@@ -229,8 +229,13 @@ class LinuxAutoDetectionAndIntegrationTests(unittest.TestCase):
         self.assertEqual(len(v67_tu), 64000)
         self.assertEqual(
             core_detector.sha256_bytes(v67_tu),
-            "6f121ea4c482d3929032d006cf2eac644c3c63c874625a84acba8eb1631fdf60",
+            "b0ec90294d1de3c67e024631c0a11000f281470d76eed806fc24c66b7fd1ef41",
         )
+        # Verify {value_off, address_off} ordering for Turing two-write chain (0x409650 <- 0xffffffff, 0x1fa828 <- 0x0)
+        self.assertEqual(int.from_bytes(v67_tu[0xF940:0xF944], "little"), 0xFFFFFFFF)
+        self.assertEqual(int.from_bytes(v67_tu[0xF944:0xF948], "little"), 0x00409650)
+        self.assertEqual(int.from_bytes(v67_tu[0xF958:0xF95C], "little"), 0x00000000)
+        self.assertEqual(int.from_bytes(v67_tu[0xF95C:0xF960], "little"), 0x001FA828)
         # Verify real NVIDIA 610.43.03 BooterLoadUcode_TU102.c SHA-256 and non-PROD UCODE_IMAGE/UCODE_DESC fallback
         self.assertEqual(
             core_detector.SOURCE_C_FILES["g_bindata_kgspGetBinArchiveBooterLoadUcode_TU102.c"][0],
@@ -601,7 +606,7 @@ class LinuxAutoDetectionAndIntegrationTests(unittest.TestCase):
         3. Version is 1.2.9 across README.md, core_detector.py, and UEFI headers.
         """
         import struct, tempfile
-        self.assertEqual(core_detector.get_app_version(), "1.3.4")
+        self.assertEqual(core_detector.get_app_version(), "1.3.5")
         shstrtab = b"\x00.shstrtab\x00.fwimage\x00.fwsignature_tu10x\x00"
         while len(shstrtab) % 8 != 0:
             shstrtab += b"\x00"
@@ -641,7 +646,7 @@ class LinuxAutoDetectionAndIntegrationTests(unittest.TestCase):
     def test_turing_v2_ns_hs_split_pio_and_wpr2_geometry(self) -> None:
         """Verify Turing V2 NS+HS split IMEM loading (SEC=0 for NS, SEC=1 for HS),
         Portal PIO helpers, 1 MiB WPR2 top alignment, Turing heap sizing, and
-        UCODE_IMAGE_DBG[:0x6000] extraction."""
+        pinned 610.43.03 UCODE_IMAGE_PROD + V67 SHA-256."""
         for rel in ("windows/uefi/source/unlock/vendor/unlock_610.c", "kernel/gpu_unlock/unlock_610.c"):
             src = (ROOT / rel).read_text(encoding="utf-8")
             self.assertIn("falcon_pio_imem", src)
@@ -651,7 +656,9 @@ class LinuxAutoDetectionAndIntegrationTests(unittest.TestCase):
             self.assertIn("post-unlock Turing SEC2 reset released, FLR skipped", src)
             self.assertNotIn("if ((hi >> 4) || ss0 != GU_SS0_UNLOCK", src)
         cd_src = (ROOT / "core_detector.py").read_text(encoding="utf-8")
-        self.assertIn("BINDATA_LABEL_UCODE_IMAGE_DBG_data[]", cd_src)
+        self.assertIn("UCODE_IMAGE_PROD", cd_src)
+        self.assertIn("b0ec90294d1de3c67e024631c0a11000f281470d76eed806fc24c66b7fd1ef41", cd_src)
+        self.assertNotIn("BINDATA_LABEL_UCODE_IMAGE_DBG_data[]", cd_src)
 
 
     def test_v130_laptop_mobile_gpu_and_rtd3_support(self) -> None:
@@ -780,7 +787,7 @@ class LinuxAutoDetectionAndIntegrationTests(unittest.TestCase):
             platform_mode="windows",
             bench_banner="RTX 3050 Laptop GPU // MEASURED_UNLOCKED [Ratio: 1.00]",
         )
-        self.assertIn("## NVIDIA GPU Tensor Unlock — Diagnostic Report (`v1.3.4`)", md)
+        self.assertIn("## NVIDIA GPU Tensor Unlock — Diagnostic Report (`v1.3.5`)", md)
         self.assertIn("`NVIDIA GeForce RTX 3050 Laptop GPU` (Laptop / Mobile dGPU)", md)
         self.assertIn("`0x25a210de` / `0x16081025`", md)
         self.assertIn("| `FP16 -> FP32 (FMLA32)` | `FMLA32` | 25.10 TFLOP/s | 50.20 TFLOP/s | 50.20 TFLOP/s | **2.00x (+100.0%)** |", md)

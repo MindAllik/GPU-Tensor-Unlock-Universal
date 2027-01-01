@@ -22,8 +22,11 @@ python3 build.py --clang /path/to/clang --linker /path/to/lld-link
 Default standalone EFI returns `EFI_UNSUPPORTED` before hardware access. For an
 execution build, `Windows_Launch_UI.bat` (or manual editing of
 `source/unlock/local_profile.h` and `source/unlock/prom_profile.h`) supplies the
-board profile and Windows ESP GUID initializer and invokes `build.py --enable-experiment`.
-Output: `source/build/BOOTX64.EFI`. Firmware hashes and names are pinned in `app_io.c`.
+board profile (including dual-pinned `GU_BOARD_SUBSYSTEM_ALT` when hardware
+`0x2C` differs from NVML) and Windows ESP GUID initializer and invokes
+`build.py --enable-experiment` (plus `--chain-next N` / `--chained-stage` for
+multi-GPU chains). Output: `source/build/BOOTX64.EFI`. Firmware hashes and names
+are pinned in `app_io.c`.
 
 Offline sanitizer self-test suite (`43` core transaction scenarios + `64` UEFI
 application/topology scenarios under `gcc -fsanitize=address,undefined`):

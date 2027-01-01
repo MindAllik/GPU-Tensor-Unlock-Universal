@@ -8,7 +8,7 @@
 #include "local_profile.h"
 
 #ifndef GU_APP_VERSION
-#define GU_APP_VERSION "1.3.4"
+#define GU_APP_VERSION "1.3.5"
 #endif
 
 #ifndef GU_BOARD_ID
@@ -16,6 +16,15 @@
 #endif
 #ifndef GU_BOARD_SUBSYSTEM
 #define GU_BOARD_SUBSYSTEM 0xf2941569U
+#endif
+#ifndef GU_BOARD_SUBSYSTEM_ALT
+#define GU_BOARD_SUBSYSTEM_ALT GU_BOARD_SUBSYSTEM
+#endif
+#ifndef GU_CHAIN_STAGE2
+#define GU_CHAIN_STAGE2 0
+#endif
+#ifndef GU_CHAINED_STAGE
+#define GU_CHAINED_STAGE 0
 #endif
 #ifndef GU_BOARD_CHIP
 #define GU_BOARD_CHIP 0x194000a1U
@@ -46,6 +55,9 @@
 #endif
 #ifndef GU_ARCH_TURING
 #define GU_ARCH_TURING 0
+#endif
+#if GU_ARCH_ADA && GU_ARCH_TURING
+#error "GU_ARCH_ADA and GU_ARCH_TURING cannot both be enabled"
 #endif
 #ifndef GU_IS_MOBILE_GPU
 #define GU_IS_MOBILE_GPU 0
@@ -84,7 +96,6 @@ struct GU_DMA {
   UINTN bytes;
   UINTN pages;
   BOOLEAN mapped;
-  BOOLEAN via_bs_pages;
 };
 typedef struct {
   EFI_BOOT_SERVICES *bs;
@@ -112,6 +123,11 @@ extern GU_PLATFORM Gu;
 #ifndef GU_ALLOW_ARCH_CHIP_FAMILY
 #define GU_ALLOW_ARCH_CHIP_FAMILY 1
 #endif
+
+static inline BOOLEAN GuSubsysMatches(UINT32 Subsys) {
+  return GU_BOARD_SUBSYSTEM == 0U || Subsys == GU_BOARD_SUBSYSTEM ||
+    (GU_BOARD_SUBSYSTEM_ALT != 0U && Subsys == GU_BOARD_SUBSYSTEM_ALT);
+}
 
 static inline BOOLEAN GuValidArchChip(UINT32 Chip) {
   if (Chip == 0U || (Chip & 0xffff0000U) == 0xbadf0000U || Chip == 0xffffffffU)

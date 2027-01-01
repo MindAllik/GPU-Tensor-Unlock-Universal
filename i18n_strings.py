@@ -16,7 +16,7 @@ I18N: dict[str, dict[str, str]] = {
         "internal_status_tpl": "UEFI={uefi} | SecureBoot={sb} | BitLocker={bl} | FastBoot={fb} | Entry={ent}",
         "err_need_admin_title": "Administrator Privileges Required",
         "err_need_admin_msg": "Modifying UEFI boot entries (bcdedit) requires Administrator privileges. Relaunch the console as Administrator now?",
-        "err_no_internal_target": "No suitable internal FAT32 partition (>=150 MB) found. Shrink any volume by ~256 MB in Disk Management (diskmgmt.msc) and format it as FAT32, then click Refresh.",
+        "err_no_internal_target": "No suitable internal FAT32 partition (>=150 MB) or mounted spacious ESP (>=220 MB free, e.g. mountvol S: /S) found. Shrink any volume by ~256 MB in Disk Management (diskmgmt.msc) and format it as FAT32, then click Refresh.",
         "warn_bitlocker_title": "BitLocker Active",
         "warn_bitlocker_msg": "BitLocker is enabled on your system drive. Changing UEFI boot order modifies TPM PCR 4 and may ask for your 48-digit BitLocker recovery key on reboot.\n\nSuspend BitLocker for 1 reboot automatically before installing?",
         "warn_secureboot_title": "Secure Boot Enabled",
@@ -26,7 +26,7 @@ I18N: dict[str, dict[str, str]] = {
         "confirm_uninstall_internal_title": "Uninstall Auto-Unlock",
         "confirm_uninstall_internal_msg": "Remove the GPU Tensor Unlock UEFI boot entry from {fwbootmgr} and clean staged files?",
 
-        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.4 // UNIVERSAL CONSOLE [WINDOWS 10 / 11]",
+        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.5 // UNIVERSAL CONSOLE [WINDOWS 10 / 11]",
         "subtitle": "Pre-Boot UEFI FMLA32 Speed-Select Unlocker for Ada Lovelace (RTX 40xx), Ampere (RTX 30xx) & Turing (RTX 20xx)",
         "issues_note": "If you encounter any issues, please describe them in the project's GitHub Issues — your feedback is very valuable to me!",
         "lang_label": "LANGUAGE:",
@@ -103,7 +103,7 @@ I18N: dict[str, dict[str, str]] = {
         "internal_status_tpl": "UEFI={uefi} | SecureBoot={sb} | BitLocker={bl} | FastBoot={fb} | Запись={ent}",
         "err_need_admin_title": "Требуются права администратора",
         "err_need_admin_msg": "Для настройки загрузочных записей UEFI (bcdedit) нужны права администратора. Перезапустить консоль от имени администратора сейчас?",
-        "err_no_internal_target": "Подходящий внутренний FAT32-раздел (>=150 МБ) не найден. Отрежьте ~256 МБ в «Управлении дисками» (diskmgmt.msc), отформатируйте в FAT32 и нажмите Обновить.",
+        "err_no_internal_target": "Подходящий внутренний FAT32-раздел (>=150 МБ) или смонтированный просторный ESP (>=220 МБ свободно, например через mountvol S: /S) не найден. Отрежьте ~256 МБ в «Управлении дисками» (diskmgmt.msc), отформатируйте в FAT32 и нажмите Обновить.",
         "warn_bitlocker_title": "Активен BitLocker",
         "warn_bitlocker_msg": "На системном диске включён BitLocker. Изменение порядка загрузки UEFI меняет TPM PCR 4, и Windows может запросить 48-значный ключ восстановления.\n\nПриостановить BitLocker на 1 перезагрузку перед установкой?",
         "warn_secureboot_title": "Включён Secure Boot",
@@ -113,7 +113,7 @@ I18N: dict[str, dict[str, str]] = {
         "confirm_uninstall_internal_title": "Удаление автоактивации",
         "confirm_uninstall_internal_msg": "Удалить запись GPU Tensor Unlock из {fwbootmgr} и очистить файлы загрузки с диска?",
 
-        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.4 // УНИВЕРСАЛЬНАЯ КОНСОЛЬ [WINDOWS 10 / 11]",
+        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.5 // УНИВЕРСАЛЬНАЯ КОНСОЛЬ [WINDOWS 10 / 11]",
         "subtitle": "UEFI-разблокировщик селекторов FMLA32 для видеокарт Ada Lovelace (RTX 40xx), Ampere (RTX 30xx) и Turing (RTX 20xx)",
         "issues_note": "Если у вас возникли какие-то проблемы, пожалуйста, опишите их в Issues проекта на GitHub — это очень ценно для меня!",
         "lang_label": "ЯЗЫК / LANG:",
@@ -190,7 +190,7 @@ I18N: dict[str, dict[str, str]] = {
         "internal_status_tpl": "UEFI={uefi} | 安全启动={sb} | BitLocker={bl} | 快速启动={fb} | 启动项={ent}",
         "err_need_admin_title": "需要管理员权限",
         "err_need_admin_msg": "修改 UEFI 启动项 (bcdedit) 需要管理员权限。是否立即以管理员身份重新启动？",
-        "err_no_internal_target": "未找到合适的内置 FAT32 分区（>=150 MB）。请在磁盘管理 (diskmgmt.msc) 中压缩约 256 MB 空间并格式化为 FAT32，然后点击刷新。",
+        "err_no_internal_target": "未找到合适的内置 FAT32 分区（>=150 MB）或已挂载的充裕 ESP（可用空间 >=220 MB，例如 mountvol S: /S）。请在磁盘管理 (diskmgmt.msc) 中压缩约 256 MB 空间并格式化为 FAT32，然后点击刷新。",
         "warn_bitlocker_title": "BitLocker 已启用",
         "warn_bitlocker_msg": "系统盘已启用 BitLocker。更改 UEFI 启动顺序会改变 TPM PCR 4，重启时可能需要 48 位恢复密钥。\n\n是否在安装前自动暂停 BitLocker 1 次重启？",
         "warn_secureboot_title": "Secure Boot 已启用",
@@ -200,7 +200,7 @@ I18N: dict[str, dict[str, str]] = {
         "confirm_uninstall_internal_title": "卸载自动解锁",
         "confirm_uninstall_internal_msg": "从 {fwbootmgr} 删除 GPU Tensor Unlock 启动项并清理磁盘上的引导文件？",
 
-        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.4 // 通用控制台 [WINDOWS 10 / 11]",
+        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.5 // 通用控制台 [WINDOWS 10 / 11]",
         "subtitle": "适用于 Ada Lovelace (RTX 40系)、Ampere (RTX 30系) 与 Turing (RTX 20系) 的 UEFI 预启动 FMLA32 算力解锁工具",
         "issues_note": "如果您遇到任何问题，请在项目的 GitHub Issues 中描述并反馈，这对我非常宝贵！",
         "lang_label": "语言 / LANG:",
@@ -276,7 +276,7 @@ I18N: dict[str, dict[str, str]] = {
         "internal_status_tpl": "UEFI={uefi} | SecureBoot={sb} | BitLocker={bl} | FastBoot={fb} | प्रविष्टि={ent}",
         "err_need_admin_title": "एडमिनिस्ट्रेटर अधिकार आवश्यक",
         "err_need_admin_msg": "UEFI बूट प्रविष्टियां (bcdedit) बदलने के लिए एडमिनिस्ट्रेटर अधिकार आवश्यक हैं। क्या अभी एडमिन के रूप में पुनः प्रारंभ करें?",
-        "err_no_internal_target": "कोई उपयुक्त आंतरिक FAT32 विभाजन (>=150 MB) नहीं मिला। Disk Management (diskmgmt.msc) में ~256 MB अलग कर FAT32 में फ़ॉर्मेट करें और रिफ़्रेश दबाएं।",
+        "err_no_internal_target": "कोई उपयुक्त आंतरिक FAT32 विभाजन (>=150 MB) या माउंट किया गया पर्याप्त ESP (>=220 MB खाली, जैसे mountvol S: /S) नहीं मिला। Disk Management (diskmgmt.msc) में ~256 MB अलग कर FAT32 में फ़ॉर्मेट करें और रिफ़्रेश दबाएं।",
         "warn_bitlocker_title": "BitLocker सक्रिय है",
         "warn_bitlocker_msg": "सिस्टम ड्राइव पर BitLocker सक्षम है। UEFI बूट क्रम बदलने से TPM PCR 4 बदलता है और रीबूट पर 48-अंकीय रिकवरी कुंजी मांगी जा सकती है।\n\nइंस्टॉल करने से पहले 1 रीबूट के लिए BitLocker स्वचालित रूप से निलंबित करें?",
         "warn_secureboot_title": "Secure Boot सक्षम है",
@@ -286,7 +286,7 @@ I18N: dict[str, dict[str, str]] = {
         "confirm_uninstall_internal_title": "ऑटो-अनलॉक हटाएं",
         "confirm_uninstall_internal_msg": "{fwbootmgr} से GPU Tensor Unlock प्रविष्टि हटाएं और डिस्क फ़ाइलें साफ़ करें?",
 
-        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.4 // यूनिवर्सल कंसोल [WINDOWS 10 / 11]",
+        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.5 // यूनिवर्सल कंसोल [WINDOWS 10 / 11]",
         "subtitle": "Ada Lovelace (RTX 40xx), Ampere (RTX 30xx) और Turing (RTX 20xx) के लिए UEFI प्री-बूट FMLA32 अनलॉकर",
         "issues_note": "यदि आपको कोई समस्या आती है, तो कृपया प्रोजेक्ट के GitHub Issues में उसका वर्णन करें — यह मेरे लिए बहुत मूल्यवान है!",
         "lang_label": "भाषा / LANG:",
@@ -379,7 +379,7 @@ OS_MISMATCH_MESSAGES: dict[str, dict[str, str]] = {
 
 I18N_LINUX: dict[str, dict[str, str]] = {
     "EN": {
-        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.4 // LINUX KERNEL MODULE CONSOLE",
+        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.5 // LINUX KERNEL MODULE CONSOLE",
         "subtitle": "Kernel Module (gpu_unlock.ko) & RM Selector Unlocker for Ada Lovelace (RTX 40xx), Ampere (RTX 30xx) & Turing (RTX 20xx)",
         "issues_note": "If you encounter any issues, please describe them in the project's GitHub Issues — your feedback is very valuable to me!",
         "lang_label": "LANGUAGE:",
@@ -435,7 +435,7 @@ I18N_LINUX: dict[str, dict[str, str]] = {
         "busy_close_msg": "A background task is currently running. Please wait for it to finish before closing the window.",
     },
     "RU": {
-        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.4 // КОНСОЛЬ LINUX [KERNEL MODULE GPU_UNLOCK.KO]",
+        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.5 // КОНСОЛЬ LINUX [KERNEL MODULE GPU_UNLOCK.KO]",
         "subtitle": "Ядерный разблокировщик селекторов FMLA32 (gpu_unlock.ko + RM ioctl) для видеокарт Ada Lovelace, Ampere и Turing",
         "issues_note": "Если у вас возникли какие-то проблемы, пожалуйста, опишите их в Issues проекта на GitHub — это очень ценно для меня!",
         "lang_label": "ЯЗЫК / LANG:",
@@ -491,7 +491,7 @@ I18N_LINUX: dict[str, dict[str, str]] = {
         "busy_close_msg": "Дождитесь завершения текущей фоновой операции перед закрытием окна.",
     },
     "ZH": {
-        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.4 // LINUX 内核模块控制台 [GPU_UNLOCK.KO]",
+        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.5 // LINUX 内核模块控制台 [GPU_UNLOCK.KO]",
         "subtitle": "适用于 Ada Lovelace、Ampere 与 Turing 的 Linux 内核模块 (gpu_unlock.ko) 与 RM 选择器解锁工具",
         "issues_note": "如果您遇到任何问题，请在项目的 GitHub Issues 中描述并反馈，这对我非常宝贵！",
         "lang_label": "语言 / LANG:",
@@ -547,7 +547,7 @@ I18N_LINUX: dict[str, dict[str, str]] = {
         "busy_close_msg": "后台任务正在运行，请等待完成后再关闭窗口。",
     },
     "HI": {
-        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.4 // LINUX कर्नेल मॉड्यूल कंसोल [GPU_UNLOCK.KO]",
+        "app_title": "NVIDIA GPU TENSOR UNLOCK v1.3.5 // LINUX कर्नेल मॉड्यूल कंसोल [GPU_UNLOCK.KO]",
         "subtitle": "Ada Lovelace, Ampere और Turing के लिए कर्नेल मॉड्यूल (gpu_unlock.ko) और RM सेलेक्टर अनलॉकर",
         "issues_note": "यदि आपको कोई समस्या आती है, तो कृपया प्रोजेक्ट के GitHub Issues में उसका वर्णन करें — यह मेरे लिए बहुत मूल्यवान है!",
         "lang_label": "भाषा / LANG:",

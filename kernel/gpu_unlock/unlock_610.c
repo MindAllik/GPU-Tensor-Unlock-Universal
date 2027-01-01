@@ -656,7 +656,7 @@ static int falcon_hs(struct unlock_transaction_work *work, const struct falcon_e
 	write_bar(work, eng->base + 0x10c, 0);
 	if (read_bar(work, eng->fbif, &trans) || inaccessible(trans))
 		return GU_RESULT(-ENODEV);
-	trans = is_tu102(work) ? ((trans & ~0x1fu) | 0x15u) : ((trans & ~7u) | 5u);
+	trans = (trans & ~7u) | 5u;
 	write_bar(work, eng->fbif, trans);
 	if (ns_size > 0) {
 		u32 trans4 = 0;
@@ -667,8 +667,9 @@ static int falcon_hs(struct unlock_transaction_work *work, const struct falcon_e
 		u32 imem0 = ~0u, dmem0 = ~0u;
 
 		boot_vec = (eng->base == SEC2_BASE) ? work->booter_hdr.os_code_off : code_va;
-		if (!read_bar(work, eng->fbif + 0x10, &trans4) && !inaccessible(trans4))
-			write_bar(work, eng->fbif + 0x10, (trans4 & ~0x1fu) | 0x15u);
+		if (eng->base != SEC2_BASE &&
+		    !read_bar(work, eng->fbif + 0x10, &trans4) && !inaccessible(trans4))
+			write_bar(work, eng->fbif + 0x10, (trans4 & ~7u) | 5u);
 		dma_wmb();
 		if (!cpu_buf || eng->base != SEC2_BASE) {
 			ret = falcon_dma(work, eng->base, code_pa, boot_vec, image,
@@ -1002,16 +1003,15 @@ static int unlock_transaction_layout(struct unlock_transaction_work *work)
 	u32 mb, vga, lo, hi, plm;
 	int ret;
 
-	if (read_bar(work, 0x001183a4, &mb) || !mb || inaccessible(mb)) {
+	if (is_tu102(work)) {
 		u32 cap = 0;
-		if (!is_tu102(work) || read_bar(work, GU_TU102_LOCAL_MEM_RANGE_OFFSET, &cap) ||
+
+		if (read_bar(work, GU_TU102_LOCAL_MEM_RANGE_OFFSET, &cap) ||
 		    !cap || inaccessible(cap))
 			return GU_RESULT(-ENODEV);
 		mb = (u32)(((u64)((cap >> 4) & 63u) << (cap & 15u)));
 		if (cap & (1u << 30))
 			mb = (mb / 16u) * 15u;
-	}
-	if (is_tu102(work)) {
 		if (read_bar(work, 0x001fa7c8, &plm) || inaccessible(plm) || !(plm & 1)) {
 			plm = 0; lo = 0; hi = 0;
 		} else if (read_bar(work, 0x001fa82c, &lo) || lo == ~0u ||
@@ -1020,7 +1020,7 @@ static int unlock_transaction_layout(struct unlock_transaction_work *work)
 		}
 		if (!mb || read_bar(work, 0x00625f04, &vga) || vga == ~0u)
 			return GU_RESULT(-ENODEV);
-	} else if (!mb ||
+	} else if (read_bar(work, 0x001183a4, &mb) || !mb || inaccessible(mb) ||
 	    read_bar(work, 0x00625f04, &vga) || vga == ~0u ||
 	    read_bar(work, 0x001fa7c8, &plm) || plm == ~0u || !(plm & 1) ||
 	    read_bar(work, 0x001fa82c, &lo) || lo == ~0u ||
@@ -1105,8 +1105,9 @@ static int unlock_transaction_layout(struct unlock_transaction_work *work)
 		 (unsigned long long)work->layout.frts_offset,
 		 (unsigned long long)work->layout.wpr_end,
 		 (unsigned long long)(in->usable_fb - (256ull << 20)));
-	/* GA102 has no scrubber: all reservations must fit the pre-scrubbed top. */
-	if (work->layout.nonwpr_start < in->usable_fb - (256ull << 20)) {
+	/* GA102 has no scrubber: all reservations must fit the pre-scrubbed top.
+	 * Turing uses the VBIOS FB range without that scrubber constraint. */
+	if (!is_tu102(work) && work->layout.nonwpr_start < in->usable_fb - (256ull << 20)) {
 		dev_err(&work->pdev->dev, "layout rejected: reservations below pre-scrubbed top 256 MiB\n");
 		return GU_RESULT(-ERANGE);
 	}
@@ -1244,7 +1245,7 @@ static int unlock_transaction_dma(struct unlock_transaction_work *work)
 	work->streaming_before = *dev->dma_mask;
 	work->coherent_before = dev->coherent_dma_mask;
 	{
-		u64 req_mask = is_tu102(work) ? DMA_BIT_MASK(40) : DMA_BIT_MASK(32);
+		u64 req_mask = DMA_BIT_MASK(32);
 
 		dev_info(dev, "DMA masks: streaming=%#llx coherent=%#llx requested=%#llx\n",
 			(unsigned long long)work->streaming_before, (unsigned long long)work->coherent_before,
@@ -1378,7 +1379,7 @@ static int unlock_transaction_fwsec(struct unlock_transaction_work *work)
 		goto out;
 	}
 	dev_info(&work->pdev->dev, "FWSEC result: scratch=%#x expected_hi16=0\n", scratch);
-	if (scratch >> 16) {
+	if ((scratch >> 16) && !(is_tu102(work) && inaccessible(scratch))) {
 		ret = -EIO;
 		goto out;
 	}
@@ -1486,8 +1487,27 @@ static int unlock_transaction_boot(struct unlock_transaction_work *work)
 			work->booter_dma, lower_32_bits(work->meta_dma),
 			upper_32_bits(work->meta_dma), true);
 	if (!is_ad102(work)) {
-		if (!ret && is_tu102(work))
-			(void)poll_us(work, SEC2_BASE + 0x100, 0x10, 0x10, 5000000, false);
+		if (is_tu102(work)) {
+			u32 wpr_hi = 0, reset_plm = 0;
+
+			/* Turing two-write chain clears WPR2_ADDR_HI, releases ACR mutex 3,
+			 * and returns via Booter's 0x7ea4 finalize path (MAILBOX0=0, HALT). */
+			halt_ret = ret ? ret : poll_us(work, SEC2_BASE + 0x100, 0x10, 0x10, 5000000, true);
+			state_ret = read_bar(work, SEC2_BASE + 0x40, &marker);
+			state_ret |= read_bar(work, SEC2_BASE + 0x100, &cpuctl);
+			state_ret |= read_bar(work, SEC2_BASE + 0x94, &debug);
+			state_ret |= read_bar(work, SEC2_BASE + 0x3c4, &reset_plm);
+			state_ret |= read_bar(work, 0x001fa828, &wpr_hi);
+			work->sec2_halt_verified = !state_ret && !inaccessible(cpuctl) && !!(cpuctl & 0x10);
+			dev_info(&work->pdev->dev,
+				 "TU102 payload result: boot=%d halt=%d mailbox0=%#x cpuctl=%#x halted=%u debug=%#x reset_plm=%#x wpr2_hi=%#x\n",
+				 ret, halt_ret, marker, cpuctl, work->sec2_halt_verified, debug, reset_plm, wpr_hi);
+			if (ret || halt_ret || state_ret || !work->sec2_halt_verified ||
+			    marker != 0u || (wpr_hi >> 4))
+				return GU_RESULT(ret ? ret : halt_ret ? halt_ret : state_ret ? -ENODEV : -EIO);
+			work->payload_verified = true;
+			return 0;
+		}
 		return GU_RESULT(ret);
 	}
 	/* The marker precedes the cleanup tail. Wait for its exit before changing
@@ -1565,7 +1585,7 @@ static int unlock_transaction_signature(struct unlock_transaction_work *work)
 		if (ret)
 			return GU_RESULT(ret);
 	} else {
-		if (is_ad102(work) && work->sec2_started && !work->sec2_halt_verified) {
+		if ((is_ad102(work) || is_tu102(work)) && work->sec2_started && !work->sec2_halt_verified) {
 			dev_err(&work->pdev->dev, "stock signature restore deferred: SEC2 HALT unverified; retaining live metadata\n");
 			return GU_RESULT(-EBUSY);
 		}
@@ -1792,18 +1812,11 @@ static int unlock_transaction_reset(struct unlock_transaction_work *work)
 		return GU_RESULT(-EIO);
 	if (read_bar(work, 0, &chip) || !chip || inaccessible(chip))
 		return GU_RESULT(-ENODEV);
-	/* This cold, unbound path has no initialized NVLink/P2P state. FLR
-	 * follows the PLM and selector writes directly: secure firmware may
-	 * reject an engine-reset write before FLR. Keep every allocation alive
-	 * with BME off until post-FLR containment is verified. */
-	/* FLR resets the display engine, so a firmware framebuffer (simpledrm,
-	 * efifb) on this card must go first; nvidia-drm replaces it later. This
-	 * does nothing on a card without one.
-	 */
-	ret = gpu_unlock_remove_apertures(work->pdev);
-	if (ret)
-		return GU_RESULT(ret);
 	if (is_tu102(work)) {
+		u32 readout = 0;
+
+		/* Turing skips PCIe FLR (which would wipe PGRAPH SS0/SS1), so the
+		 * display engine is not reset and framebuffer apertures stay intact. */
 		write_bar(work, feat_plm_offset(work), 0xffffffefu);
 		ret = hold_sec2_reset(work, "post-unlock-turing");
 		if (ret)
@@ -1816,9 +1829,10 @@ static int unlock_transaction_reset(struct unlock_transaction_work *work)
 		    read_bar(work, feat_ss1_offset(work), &ss1) || inaccessible(ss1) ||
 		    read_bar(work, feat_plm_offset(work), &plm) || (plm & 0xffff0000u) == 0xbadf0000u)
 			return GU_RESULT(-ENODEV);
+		(void)read_bar(work, GU_TU102_FEAT_READOUT_0_OFFSET, &readout);
 		dev_info(&work->pdev->dev,
-			 "post-unlock Turing SEC2 reset released, FLR skipped, WPR2=%08x:%08x PLM=%#x SS0=%08x SS1=%08x\n",
-			 lo, hi, plm, ss0, ss1);
+			 "post-unlock Turing SEC2 reset released, FLR skipped, WPR2=%08x:%08x PLM=%#x SS0=%08x SS1=%08x readout=%#x\n",
+			 lo, hi, plm, ss0, ss1, readout);
 		if (hi >> 4) {
 			dev_err(&work->pdev->dev,
 				"Turing WPR2 still enabled: lo=%#x hi=%#x; stock driver requires HI.VAL=0\n",
@@ -1830,6 +1844,17 @@ static int unlock_transaction_reset(struct unlock_transaction_work *work)
 		work->quiesced = true;
 		return 0;
 	}
+	/* This cold, unbound path has no initialized NVLink/P2P state. FLR
+	 * follows the PLM and selector writes directly: secure firmware may
+	 * reject an engine-reset write before FLR. Keep every allocation alive
+	 * with BME off until post-FLR containment is verified. */
+	/* FLR resets the display engine, so a firmware framebuffer (simpledrm,
+	 * efifb) on this card must go first; nvidia-drm replaces it later. This
+	 * does nothing on a card without one.
+	 */
+	ret = gpu_unlock_remove_apertures(work->pdev);
+	if (ret)
+		return GU_RESULT(ret);
 	dev_info(&work->pdev->dev, "PCIe FLR begin: BME=0 DMA retained, chip=%#x\n", chip);
 	ret = pcie_flr(work->pdev);
 	dev_info(&work->pdev->dev, "PCIe FLR returned: result=%d\n", ret);

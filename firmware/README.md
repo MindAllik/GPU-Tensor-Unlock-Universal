@@ -28,18 +28,20 @@ FLR/stock-driver persistence and approximately doubled FP32-accumulate tensor
 throughput on one card. This payload and its plaintext-derived instruction
 addresses come from [TOTORONG's AD103_win_unlocker](https://huggingface.co/TOTORONG/AD103_win_unlocker).
 
-The TU102 payload reproduces the six-write chain pinned in `turing-610.43.03.json`
-at SHA-256 `6f121ea4c482d3929032d006cf2eac644c3c63c874625a84acba8eb1631fdf60`
-(adapted from `Zagitta/gpu-unlock`). It opens `WPR_CFG` (`0x001fa7cc -> 0xfffff0ff`)
-and Turing `FEAT_OVR_PLM` (`0x00409650 -> 0xffffffff`) across six write frames,
-followed by SE/CSB handshake (`0x6521`), cleanup (`0x7f27 -> 0x0ccb`), and
-clean exit (`0x7ea4`).
+The TU102 payload reproduces the two-write chain pinned in `turing-610.43.03.json`
+at SHA-256 `b0ec90294d1de3c67e024631c0a11000f281470d76eed806fc24c66b7fd1ef41`
+(adapted from `nlzy/turing-unlock` and `Zagitta/gpu-unlock` PR #294). It opens
+Turing `FEAT_OVR_PLM` (`0x00409650 <- 0xffffffff`) and clears `WPR2_ADDR_HI`
+(`0x001fa828 <- 0x00000000`) via `0x10b9`, releases ACR mutex 3 (`0x0cbd` ->
+`0x8e18` -> `0x0c95` -> `0x1f89` -> `0x0e85`), and exits through Booter's
+normal finalize path (`0x7ea4`, publishing `MAILBOX0 = 0` and halting SEC2).
 
 The manifest records payload offsets separately from DMEM addresses. With the
 modeled copy base `0x600`, the canary at payload `0xf94c` lies at DMEM `0xff4c`,
 and the return slot at payload `0xf950` lies at DMEM `0xff50`. The AD102
 FEAT_OVR_PLM address word is at payload `0xf9cc`; GA102 uses `0xf960`; TU102
-uses `0xf95c` (`0x00409650`).
+places `FEAT_OVR_PLM` at `0xf944` (`value` at `0xf940`) and `WPR2_ADDR_HI` at
+`0xf95c` (`value` at `0xf958`).
 
 Both scripts check every input and output against its pinned SHA-256 before
 writing anything. Python 3 and the `zstd` command are required for extraction. See

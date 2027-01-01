@@ -528,7 +528,7 @@ static int falcon_hs(struct unlock_transaction_work *work, const struct falcon_e
 	write_bar(work, eng->base + 0x10c, 0);
 	if (read_bar(work, eng->fbif, &trans) || inaccessible(trans))
 		return GU_RESULT(-ENODEV);
-	trans = GU_ARCH_TURING ? ((trans & ~0x1fu) | 0x15u) : ((trans & ~7u) | 5u);
+	trans = (trans & ~7u) | 5u;
 	write_bar(work, eng->fbif, trans);
 	if (ns_size > 0) {
 		u32 trans4 = 0;
@@ -539,8 +539,9 @@ static int falcon_hs(struct unlock_transaction_work *work, const struct falcon_e
 		u32 imem0 = ~0u, dmem0 = ~0u;
 
 		boot_vec = (eng->base == SEC2_BASE) ? work->booter_hdr.os_code_off : code_va;
-		if (!read_bar(work, eng->fbif + 0x10, &trans4) && !inaccessible(trans4))
-			write_bar(work, eng->fbif + 0x10, (trans4 & ~0x1fu) | 0x15u);
+		if (eng->base != SEC2_BASE &&
+		    !read_bar(work, eng->fbif + 0x10, &trans4) && !inaccessible(trans4))
+			write_bar(work, eng->fbif + 0x10, (trans4 & ~7u) | 5u);
 		dma_wmb();
 		if (!cpu_buf || eng->base != SEC2_BASE) {
 			ret = falcon_dma(work, eng->base, code_pa, boot_vec, image,
@@ -764,7 +765,7 @@ static void free_coherent(struct unlock_transaction_work *work)
 		work->fwsec_cpu = NULL;
 	}
 	if (work->booter_cpu)
-		dma_free_coherent(&work->pdev->dev, GU_BOOTER_IMAGE_SIZE,
+		dma_free_coherent(&work->pdev->dev, work->booter_image_size,
 				  work->booter_cpu, work->booter_dma);
 	if (work->v67_cpu)
 		dma_free_coherent(&work->pdev->dev, GU_V67_SIZE, work->v67_cpu,
@@ -912,19 +913,17 @@ static int unlock_transaction_layout(struct unlock_transaction_work *work)
 	u32 mb, vga, lo, hi, plm;
 	int ret;
 
-	if (read_bar(work, 0x001183a4, &mb))
-		return GU_RESULT(-ENODEV);
-	if (!mb || inaccessible(mb)) {
+#if defined(GU_ARCH_TURING) && GU_ARCH_TURING
+	{
 		u32 cap = 0;
 
 		if (read_bar(work, GU_TU102_LOCAL_MEM_RANGE_OFFSET, &cap) ||
-		    inaccessible(cap))
+		    !cap || inaccessible(cap))
 			return GU_RESULT(-ENODEV);
 		mb = ((cap >> 4) & 63u) << (cap & 15u);
 		if (cap & (1u << 30))
 			mb = (mb / 16u) * 15u;
 	}
-#if defined(GU_ARCH_TURING) && GU_ARCH_TURING
 	if (read_bar(work, 0x001fa7c8, &plm) || inaccessible(plm) || !(plm & 1)) {
 		plm = 0; lo = 0; hi = 0;
 	} else if (read_bar(work, 0x001fa82c, &lo) || lo == ~0u ||
@@ -934,7 +933,7 @@ static int unlock_transaction_layout(struct unlock_transaction_work *work)
 	if (!mb || mb == ~0u || read_bar(work, 0x00625f04, &vga) || vga == ~0u)
 		return GU_RESULT(-ENODEV);
 #else
-	if (!mb || mb == ~0u ||
+	if (read_bar(work, 0x001183a4, &mb) || !mb || inaccessible(mb) ||
 	    read_bar(work, 0x00625f04, &vga) || vga == ~0u ||
 	    read_bar(work, 0x001fa7c8, &plm) || plm == ~0u || !(plm & 1) ||
 	    read_bar(work, 0x001fa82c, &lo) || lo == ~0u ||
@@ -1022,8 +1021,9 @@ static int unlock_transaction_layout(struct unlock_transaction_work *work)
 		 (unsigned long long)work->layout.frts_offset,
 		 (unsigned long long)work->layout.wpr_end,
 		 (unsigned long long)(in->usable_fb - (256ull << 20)));
-	/* GA102 has no scrubber: all reservations must fit the pre-scrubbed top. */
-	if (work->layout.nonwpr_start < in->usable_fb - (256ull << 20)) {
+	/* GA102 has no scrubber: all reservations must fit the pre-scrubbed top.
+	 * Turing uses the VBIOS FB range without that scrubber constraint. */
+	if (!GU_ARCH_TURING && work->layout.nonwpr_start < in->usable_fb - (256ull << 20)) {
 		dev_err(&work->pdev->dev, "layout rejected: reservations below pre-scrubbed top 256 MiB\n");
 		return GU_RESULT(-ERANGE);
 	}
@@ -1149,7 +1149,7 @@ static int unlock_transaction_dma(struct unlock_transaction_work *work)
 	work->streaming_before = *dev->dma_mask;
 	work->coherent_before = dev->coherent_dma_mask;
 	{
-		u64 req_mask = GU_ARCH_TURING ? DMA_BIT_MASK(40) : DMA_BIT_MASK(32);
+		u64 req_mask = DMA_BIT_MASK(32);
 
 		dev_info(dev, "DMA masks: streaming=%#llx coherent=%#llx requested=%#llx\n",
 			(unsigned long long)work->streaming_before, (unsigned long long)work->coherent_before,
@@ -1521,7 +1521,7 @@ static int unlock_transaction_boot(struct unlock_transaction_work *work)
  if (read_bar(work,0x1fa824,&saved_lo) || inaccessible(saved_lo) ||
      read_bar(work,0x1fa828,&saved_hi) || inaccessible(saved_hi)) return GU_RESULT(-EIO);
  for(index=0;index<ARRAY_SIZE(plm_targets);index++) {
-  if(read_target_plm(work,plm_targets[index].addr,&plm,(GU_ARCH_ADA?(index!=1):(GU_ARCH_TURING?(index==3):(index==0||index==3)))))return GU_RESULT(-ENODEV);
+  if(read_target_plm(work,plm_targets[index].addr,&plm,(GU_ARCH_TURING?(index==3):(GU_ARCH_ADA?(index!=1):(index==0||index==3)))))return GU_RESULT(-ENODEV);
   dev_info(&work->pdev->dev,"AD102 PLM initial: index=%u target=%s value=%#x expected=%#x\n",index,plm_targets[index].name,plm,plm_targets[index].value);
  }
  dev_info(&work->pdev->dev,"AD102 SINGLE FIRE: WPR_CFG->FBPA->WPR->FEAT inside one SEC2 execution; max_starts=1\n");
@@ -1534,12 +1534,12 @@ static int unlock_transaction_boot(struct unlock_transaction_work *work)
   h->os_data_off,h->os_data_size,0,h->patch_loc-h->os_data_off,h->engine_id,
   h->ucode_id,work->booter_dma,lower_32_bits(work->meta_dma),upper_32_bits(work->meta_dma),true,true);
  if(Gu.fault)return GU_RESULT(ret ? ret : -EIO);
-#if !defined(GU_ARCH_ADA) || GU_ARCH_ADA
+#if defined(GU_ARCH_TURING) && GU_ARCH_TURING
+ /* Turing two-write chain clears WPR2_ADDR_HI, releases ACR mutex 3, and
+  * returns via Booter's 0x7ea4 finalize path (MAILBOX0=0, SEC2 HALTED). */
  halt_ret=ret ? ret : poll_us(work,SEC2_BASE+0x100,0x10,0x10,5000000,true);
-#elif defined(GU_ARCH_TURING) && GU_ARCH_TURING
- if(!ret)
-  (void)poll_us(work,SEC2_BASE+0x100,0x10,0x10,5000000,false);
- halt_ret=ret;
+#elif !defined(GU_ARCH_ADA) || GU_ARCH_ADA
+ halt_ret=ret ? ret : poll_us(work,SEC2_BASE+0x100,0x10,0x10,5000000,true);
 #else
  /* On Ampere GA10x, completion is proven by the FEAT_OVR_PLM transition observed
   * in sec2_observe_plm; SEC2 CPUCTL may remain non-halted until post-FLR reset.
@@ -1551,19 +1551,25 @@ static int unlock_transaction_boot(struct unlock_transaction_work *work)
     read_bar(work,SEC2_BASE+0x94,&debug))return GU_RESULT(-ENODEV);
  work->sec2_halt_verified=!inaccessible(cpuctl) && !!(cpuctl&0x10);
  for(index=0;index<ARRAY_SIZE(plm_targets);index++) {
-  if(read_target_plm(work,plm_targets[index].addr,&plm,(GU_ARCH_ADA?(index!=1):(GU_ARCH_TURING?(index==3):(index==0||index==3)))))return GU_RESULT(-ENODEV);
+  if(read_target_plm(work,plm_targets[index].addr,&plm,(GU_ARCH_TURING?(index==3):(GU_ARCH_ADA?(index!=1):(index==0||index==3)))))return GU_RESULT(-ENODEV);
   dev_info(&work->pdev->dev,"AD102 PLM final: index=%u target=%s value=%#x expected=%#x matched=%u\n",index,plm_targets[index].name,plm,plm_targets[index].value,plm==plm_targets[index].value);
-#if !defined(GU_ARCH_ADA) || GU_ARCH_ADA
+#if defined(GU_ARCH_TURING) && GU_ARCH_TURING
+  if(index==3 && plm!=plm_targets[index].value) { all=false; required=false; }
+#elif !defined(GU_ARCH_ADA) || GU_ARCH_ADA
   if(plm!=plm_targets[index].value) { all=false; if(index!=1)required=false; }
 #else
   if(index==3 && plm!=plm_targets[index].value) { all=false; required=false; }
 #endif
  }
  if(read_bar(work,0x1fa824,&post_lo) || read_bar(work,0x1fa828,&post_hi))return GU_RESULT(-ENODEV);
+#if defined(GU_ARCH_TURING) && GU_ARCH_TURING
+ dev_info(&work->pdev->dev,"TU102 SINGLE RESULT: booter_ret=%d halt_ret=%d all_expected=%u marker=%#x marker_ok=%u cpuctl=%#x debug=%#x WPR2=%08x:%08x\n",ret,halt_ret,all,marker,marker==0u,cpuctl,debug,post_hi,post_lo);
+ work->completion_evidence = !ret && !halt_ret && required && work->sec2_halt_verified && marker==0u && !(post_hi >> 4);
+#elif !defined(GU_ARCH_ADA) || GU_ARCH_ADA
  dev_info(&work->pdev->dev,"AD102 SINGLE RESULT: booter_ret=%d halt_ret=%d all_expected=%u marker=%#x marker_ok=%u cpuctl=%#x debug=%#x WPR2=%08x:%08x\n",ret,halt_ret,all,marker,marker==0x67b00001u,cpuctl,debug,post_hi,post_lo);
-#if !defined(GU_ARCH_ADA) || GU_ARCH_ADA
  work->completion_evidence = !ret && !halt_ret && required && marker==0x67b00001u && work->sec2_halt_verified && debug==0xda550000u;
 #else
+ dev_info(&work->pdev->dev,"AD102 SINGLE RESULT: booter_ret=%d halt_ret=%d all_expected=%u marker=%#x marker_ok=%u cpuctl=%#x debug=%#x WPR2=%08x:%08x\n",ret,halt_ret,all,marker,marker==0x67b00001u,cpuctl,debug,post_hi,post_lo);
  work->completion_evidence = !ret && !halt_ret && required;
 #endif
  if(!work->completion_evidence)
@@ -1604,6 +1610,8 @@ static int unlock_transaction_signature(struct unlock_transaction_work *work)
 		dma_wmb();
 		work->published = true;
 	} else {
+		if ((GU_ARCH_TURING || GU_ARCH_ADA) && work->sec2_launched && !work->sec2_halt_verified)
+			return GU_RESULT(-EBUSY);
 		put_le64(meta + 72, work->stock_dma);
 		put_le64(meta + 80, work->stock_size);
 		dma_wmb();
@@ -1831,23 +1839,27 @@ static int unlock_transaction_reset(struct unlock_transaction_work *work)
 	/* On Turing (TU10x), SS0/SS1 live in PGRAPH (0x00409664/0x0040966c) and would be
 	 * wiped by a PCIe FLR. Relock FEAT_PLM (0x00409650 -> 0xffffffef) so stock driver
 	 * DEVINIT cannot overwrite SS0/SS1, and reset SEC2 cleanly without FLR.
-	 * WPR2_PLM (0x001fa7c4) remains level-protected on Turing so host writes to WPR2
-	 * are ignored by hardware; stock GSP-RM re-establishes WPR2 on OS boot. */
-	write_bar(work, GU_FEAT_PLM_OFFSET, 0xffffffefu);
-	ret = hold_sec2_reset(work, "post-unlock-turing");
-	if (ret)
-		return GU_RESULT(ret);
-	write_bar(work, SEC2_BASE + 0x40, 0);
-	write_bar(work, SEC2_BASE + 0x44, 0);
-	if (read_bar(work, 0x001fa824, &lo) || inaccessible(lo) ||
-	    read_bar(work, 0x001fa828, &hi) || inaccessible(hi) ||
-	    read_bar(work, GU_FEAT_SS0_OFFSET, &ss0) || inaccessible(ss0) ||
-	    read_bar(work, GU_FEAT_SS1_OFFSET, &ss1) || inaccessible(ss1) ||
-	    read_bar(work, GU_FEAT_PLM_OFFSET, &plm) || (plm & 0xffff0000u) == 0xbadf0000u)
-		return GU_RESULT(-ENODEV);
-	dev_info(&work->pdev->dev,
-		 "post-unlock Turing SEC2 reset released, FLR skipped, WPR2=%08x:%08x PLM=%#x SS0=%08x SS1=%08x\n",
-		 lo, hi, plm, ss0, ss1);
+	 * The two-write TU102 chain clears WPR2_ADDR_HI itself (HI.VAL=0). */
+	{
+		u32 readout = 0;
+
+		write_bar(work, GU_FEAT_PLM_OFFSET, 0xffffffefu);
+		ret = hold_sec2_reset(work, "post-unlock-turing");
+		if (ret)
+			return GU_RESULT(ret);
+		write_bar(work, SEC2_BASE + 0x40, 0);
+		write_bar(work, SEC2_BASE + 0x44, 0);
+		if (read_bar(work, 0x001fa824, &lo) || inaccessible(lo) ||
+		    read_bar(work, 0x001fa828, &hi) || inaccessible(hi) ||
+		    read_bar(work, GU_FEAT_SS0_OFFSET, &ss0) || inaccessible(ss0) ||
+		    read_bar(work, GU_FEAT_SS1_OFFSET, &ss1) || inaccessible(ss1) ||
+		    read_bar(work, GU_FEAT_PLM_OFFSET, &plm) || (plm & 0xffff0000u) == 0xbadf0000u)
+			return GU_RESULT(-ENODEV);
+		(void)read_bar(work, GU_TU102_FEAT_READOUT_0_OFFSET, &readout);
+		dev_info(&work->pdev->dev,
+			 "post-unlock Turing SEC2 reset released, FLR skipped, WPR2=%08x:%08x PLM=%#x SS0=%08x SS1=%08x readout=%#x\n",
+			 lo, hi, plm, ss0, ss1, readout);
+	}
 	if (hi >> 4) {
 		dev_err(&work->pdev->dev,
 			"Turing WPR2 still enabled: lo=%#x hi=%#x; stock driver requires HI.VAL=0\n",

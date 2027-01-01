@@ -58,7 +58,7 @@ static EFI_STATUS PreloadStage2(VOID) {
   if(!h||n>256){GuFree(h);return EFI_COMPROMISED_DATA;}
   for(UINTN i=0;i<n;i++) {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs=NULL;EFI_FILE_PROTOCOL *root=NULL,*file=NULL;
-    if(!GuIsBootVolume(h[i]))continue;
+    if(!GuIsPayloadVolume(h[i]))continue;
     if(EFI_ERROR(Gu.bs->HandleProtocol(h[i],&FsGuid,(VOID**)&fs))||!fs||EFI_ERROR(fs->OpenVolume(fs,&root))||!root)continue;
     if(!EFI_ERROR(root->Open(root,&file,(CHAR16*)Stage2Path,EFI_FILE_MODE_READ,0))&&file) {
       UINT8 mz[2];UINTN bytes=2;
@@ -92,7 +92,7 @@ static EFI_STATUS ProbeWindowsBootVolume(EFI_HANDLE Handle,UINTN *Found) {
 }
 /* Select the Windows ESP queried from this local machine, with automatic non-boot
    volume scan fallback when KOH_WINDOWS_ESP_GUID is AUTO (all-zero) or changed. */
-static EFI_STATUS PreloadWindows(VOID) {
+static EFI_STATUS PreloadWindowsEx(BOOLEAN LogToFile) {
   EFI_HANDLE *h=NULL;UINTN n=0,found=0;
   EFI_STATUS s=Gu.bs->LocateHandleBuffer(ByProtocol,&FsGuid,NULL,&n,&h);
   if(EFI_ERROR(s))return s;
@@ -109,17 +109,21 @@ static EFI_STATUS PreloadWindows(VOID) {
       if(EFI_ERROR(s))break;
     }
   }
-  GuFree(h);GuLog("Windows candidates=%zu status=%#llx\n",(size_t)found,(unsigned long long)s);
+  GuFree(h);
+  if(LogToFile)GuLog("Windows candidates=%zu status=%#llx\n",(size_t)found,(unsigned long long)s);
   if(EFI_ERROR(s))return s;
   if(found!=1)return found?EFI_NO_MAPPING:EFI_NOT_FOUND;
   s=MakeWindowsPath();if(EFI_ERROR(s))return s;
   s=Gu.bs->LoadImage(FALSE,Gu.image,WindowsDevicePath,NULL,0,&WindowsImage);
-  GuLog("Windows LoadImage=%#llx\n",(unsigned long long)s);
+  if(LogToFile)GuLog("Windows LoadImage=%#llx\n",(unsigned long long)s);
   if(EFI_ERROR(s))return s;
   EFI_LOADED_IMAGE_PROTOCOL *li=NULL;
   s=Gu.bs->HandleProtocol(WindowsImage,&LoadedGuid,(VOID**)&li);
   if(EFI_ERROR(s)||!li||li->DeviceHandle!=WindowsVolume||li->ImageCodeType!=EfiLoaderCode)return EFI_COMPROMISED_DATA;
-  return GuLogReady()?EFI_SUCCESS:EFI_DEVICE_ERROR;
+  return (!LogToFile || GuLogReady())?EFI_SUCCESS:EFI_DEVICE_ERROR;
+}
+static EFI_STATUS PreloadWindows(VOID) {
+  return PreloadWindowsEx(TRUE);
 }
 static EFI_STATUS VerifySelectors(const char *phase) {
   UINT32 ss0=GuRead32(GU_FEAT_SS0_OFFSET),ss1=GuRead32(GU_FEAT_SS1_OFFSET),plm=GuRead32(GU_FEAT_PLM_OFFSET);
@@ -292,7 +296,7 @@ static EFI_STATUS GuStartNativeGopFromProm(VOID) {
       memcpy(rom_copy,Gu.pci->RomImage,rom_sz);
       EFI_STATUS rom_res=GuTryStartNativeGopFromBuffer(rom_copy,rom_sz,"PciIo.RomImage");
       GuFree(rom_copy);
-      if(!EFI_ERROR(rom_res) && GuCountTargetGopChildren()>0)return EFI_SUCCESS;
+      if(!EFI_ERROR(rom_res))return EFI_SUCCESS;
     }
   }
   /* 2. Fall back to BAR0 PROM window (covers CSM-on boards where PciIo.RomImage only shadows the 64 KB legacy BIOS). */
@@ -348,7 +352,7 @@ static VOID GuRestoreVgaAndDecodeAttributes(BOOLEAN is_csm_bios_video,BOOLEAN ha
   }
 }
 static EFI_STATUS RestoreDisplayForWindows(EFI_HANDLE Driver) {
-  if(!WindowsImage || !Driver || !GuScreenDetached || !GuSafeToReturn() || !Gu.quiesced ||
+  if(!WindowsImage || !Driver || !DriverReleased || !GuSafeToReturn() || !Gu.quiesced ||
      Gu.flrs!=1 || Gu.allocations || Gu.dma_count || !Gu.owned || Gu.fault)return EFI_NOT_READY;
   EFI_STATUS s=VerifySelectors("POST-FLR");if(EFI_ERROR(s))return s;
   GuLogText("stage=before_GOP_reconnect; transaction quiesced, DMA released, PCI restored\n");
@@ -356,11 +360,18 @@ static EFI_STATUS RestoreDisplayForWindows(EFI_HANDLE Driver) {
   if(!GuLogReady())return EFI_DEVICE_ERROR;
   s=Gu.bs->CloseProtocol(Gu.handle,&PciGuid,Gu.image,NULL);if(EFI_ERROR(s))return s;
   Gu.owned=FALSE;
+  BOOLEAN headless_secondary=(InitialTargetMatched==0 && PendingOwner.child_count==0 && OtherCount>0);
   EFI_DRIVER_BINDING_PROTOCOL *binding=NULL;
   EFI_STATUS bs_lookup=Gu.bs->HandleProtocol(Driver,&HandoffBindingGuid,(VOID**)&binding);
   BOOLEAN has_explicit_binding=(!EFI_ERROR(bs_lookup) && binding && binding->Supported && binding->Start);
   BOOLEAN is_csm_bios_video=(PendingOwner.size>0 && PendingOwner.size<=65536U) || (PendingOwner.version>0 && PendingOwner.version<=0x30U);
-  if(has_explicit_binding || (InitialBootBme && is_csm_bios_video)) {
+  if(headless_secondary) {
+    /* Headless secondary/eGPU with an independent display adapter (e.g. Intel/AMD iGPU):
+       do NOT reconnect UEFI GOP onto the monitorless target GPU (prevents double-loading
+       NVIDIA GOP and prevents Turing GOP DEVINIT from wiping PGRAPH SS0/SS1). */
+    GuLogText("Headless secondary/eGPU handoff: skipped GOP reconnect (independent display active)\n");
+    GuCheckpointReport();
+  } else if(has_explicit_binding || (InitialBootBme && is_csm_bios_video)) {
     /* Real UEFI hardware path: restore IO|MEM|VGA decode before starting GOP, then run
        Native-GOP from OptionROM (with PCIR + NPDE stepping) and/or explicit GOP DriverBinding
        without calling generic PCI-level ConnectController(Gu.handle) which deadlocks in CSM BiosVideoDxe (#106/#107/#133). */
@@ -384,16 +395,17 @@ static EFI_STATUS RestoreDisplayForWindows(EFI_HANDLE Driver) {
     if(EFI_ERROR(conn_status) && !InitialBootBme)return conn_status;
   }
   s=GuRefreshTargetPci();if(EFI_ERROR(s))return s;
-  GuRestoreVgaAndDecodeAttributes(is_csm_bios_video,has_explicit_binding);
+  GuRestoreVgaAndDecodeAttributes(headless_secondary?FALSE:is_csm_bios_video,
+    headless_secondary?FALSE:has_explicit_binding);
   ExpectDetached=FALSE;
   BOOLEAN disp_ok=DisplayCheck();
   if(!disp_ok) {
-    if(!InitialBootBme && !has_explicit_binding && !is_csm_bios_video)return EFI_DEVICE_ERROR;
+    if(!InitialBootBme && !has_explicit_binding && !is_csm_bios_video && !headless_secondary)return EFI_DEVICE_ERROR;
     GuLogText("GOP reconnect deferred to Windows Boot Manager (POST-GOP selectors and BARs verified)\n");
   }
   UINT16 command=0,expected_cmd=(UINT16)InitialConfig[1];UINT32 value=0;
   s=GuConfigRead(EfiPciIoWidthUint16,4,&command);
-  BOOLEAN cmd_ok=(InitialBootBme || has_explicit_binding || is_csm_bios_video)?((command&2U)!=0 && !(command&4U)):(command==expected_cmd && !(command&4U));
+  BOOLEAN cmd_ok=(InitialBootBme || has_explicit_binding || is_csm_bios_video || headless_secondary)?((command&2U)!=0 && !(command&4U)):(command==expected_cmd && !(command&4U));
   if(EFI_ERROR(s)||!cmd_ok)return EFI_DEVICE_ERROR;
   for(UINT32 offset=0x10;offset<=0x24;offset+=4) {
     s=GuConfigRead(EfiPciIoWidthUint32,offset,&value);

@@ -122,25 +122,31 @@ def extract_assets(source_root: Path, output: Path, chip: str = "ga102") -> None
     if chip not in ("ga102", "ad102", "tu102"):
         raise ValueError("unsupported firmware profile: " + chip)
     if chip == "tu102":
+        tu_manifest = json.loads(TURING_MANIFEST.read_text(encoding="utf-8"))
+        src_pins = tu_manifest.get("generated_sources") or {}
         inputs = {}
         for name in TU102_PINNED:
             path = source_root / 'src/nvidia/generated' / name
             if not path.is_file():
                 raise ValueError('missing generated Turing source: ' + name)
-            inputs[name] = path.read_bytes().decode('ascii')
+            raw = path.read_bytes()
+            expected_src_sha = src_pins.get(name)
+            if expected_src_sha and hashlib.sha256(raw).hexdigest() != expected_src_sha:
+                raise ValueError('pinned generated source mismatch: ' + name)
+            inputs[name] = raw.decode('ascii')
         booter = build_bundle(inputs['g_bindata_kgspGetBinArchiveBooterLoadUcode_TU102.c'])
         boot = inputs['g_bindata_kgspGetBinArchiveGspRmBoot_TU102.c']
-        if 'BINDATA_LABEL_UCODE_IMAGE_DBG_data[]' in boot:
-            dbg_image = _array_bytes(boot, 'UCODE_IMAGE_DBG')[0]
-            image = dbg_image[:0x6000] if len(dbg_image) >= 0x6000 else dbg_image
-        else:
-            image = _array_bytes(boot, 'UCODE_IMAGE_PROD')[0]
+        image = _array_bytes(boot, 'UCODE_IMAGE_PROD')[0]
         desc = _array_bytes(boot, 'UCODE_DESC_PROD')[0]
         blobs = {
             'booter_load_tu102.bin': booter,
             'gsp_boot_tu102.bin': image,
             'gsp_boot_desc_tu102.bin': desc,
         }
+        pinned = tu_manifest.get('derived_assets') or {}
+        for name, data in blobs.items():
+            if name in pinned and hashlib.sha256(data).hexdigest() != pinned[name]:
+                raise ValueError('derived asset differs from its pinned SHA-256: ' + name)
         sec2_bl_path = source_root / 'src/nvidia/generated/g_bindata_ksec2GetBinArchiveSec2blUcode_TU102.c'
         if sec2_bl_path.is_file():
             sec2_text = sec2_bl_path.read_bytes().decode('ascii')

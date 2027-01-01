@@ -12,7 +12,7 @@ static EFI_GUID LoadedGuid=EFI_LOADED_IMAGE_PROTOCOL_GUID,PathGuid=EFI_DEVICE_PA
   FsGuid=EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,InfoGuid=EFI_FILE_INFO_ID,
   BlockIoGuid=EFI_BLOCK_IO_PROTOCOL_GUID;
 static EFI_SYSTEM_TABLE *Table;
-static EFI_HANDLE BootDeviceHandle;
+static EFI_HANDLE BootDeviceHandle,PayloadDeviceHandle;
 static EFI_FILE_PROTOCOL *Root,*Parent,*Run,*Report;
 static BOOLEAN LogFault;
 BOOLEAN GuScreenDetached;
@@ -44,7 +44,7 @@ typedef struct {const char *name;CHAR16 *file;UINTN size;const char *hash;} ASSE
 #endif
 static const ASSET_SPEC Specs[]={
  {"gpu-unlock/610.43.03/booter_load_tu102.bin",L"ASSETS\\booter_load_tu102.bin",GU_TU102_BOOTER_SIZE,GU_TU102_BOOTER_HASH},
- {"gpu-unlock/610.43.03/v67-tu102-610.43.03.bin",L"ASSETS\\v67-tu102-610.43.03.bin",64000,"6f121ea4c482d3929032d006cf2eac644c3c63c874625a84acba8eb1631fdf60"},
+ {"gpu-unlock/610.43.03/v67-tu102-610.43.03.bin",L"ASSETS\\v67-tu102-610.43.03.bin",64000,"b0ec90294d1de3c67e024631c0a11000f281470d76eed806fc24c66b7fd1ef41"},
  {"gpu-unlock/610.43.03/gsp_tu10x.bin",L"ASSETS\\gsp_tu10x.bin",GU_TU102_GSP_SIZE,GU_TU102_GSP_HASH},
  {"gpu-unlock/610.43.03/gsp_boot_tu102.bin",L"ASSETS\\gsp_boot_tu102.bin",GU_TU102_BOOT_SIZE,GU_TU102_BOOT_HASH},
  {"gpu-unlock/610.43.03/gsp_boot_desc_tu102.bin",L"ASSETS\\gsp_boot_desc_tu102.bin",GU_TU102_BOOT_DESC_SIZE,GU_TU102_BOOT_DESC_HASH}
@@ -102,6 +102,14 @@ VOID GuLog(const char *Format,...) {
   GuLogText(text);
 }
 BOOLEAN GuLogReady(VOID){return Report && !LogFault;}
+static VOID FlushPayloadBlocks(VOID) {
+  EFI_HANDLE vol=PayloadDeviceHandle?PayloadDeviceHandle:BootDeviceHandle;
+  if(!vol || !Table || !Table->BootServices || !Table->BootServices->HandleProtocol)return;
+  EFI_BLOCK_IO_PROTOCOL *bio=NULL;
+  if(!EFI_ERROR(Table->BootServices->HandleProtocol(vol,&BlockIoGuid,(VOID **)&bio)) && bio && bio->FlushBlocks) {
+    bio->FlushBlocks(bio);
+  }
+}
 VOID GuCheckpointReport(VOID) {
   if(!Report || !Run || LogFault || Gu.retained)return;
   Report->Flush(Report);
@@ -124,6 +132,7 @@ VOID GuCheckpointReport(VOID) {
       }
     }
   }
+  FlushPayloadBlocks();
 }
 static BOOLEAN UsbPath(EFI_HANDLE Handle) {
   EFI_DEVICE_PATH_PROTOCOL *path=NULL;
@@ -203,6 +212,11 @@ BOOLEAN GuIsBootVolume(EFI_HANDLE Handle) {
   if(!BootDeviceHandle || !Handle)return FALSE;
   return Handle==BootDeviceHandle || SameDevicePath(Handle,BootDeviceHandle);
 }
+BOOLEAN GuIsPayloadVolume(EFI_HANDLE Handle) {
+  EFI_HANDLE vol=PayloadDeviceHandle?PayloadDeviceHandle:BootDeviceHandle;
+  if(!vol || !Handle)return FALSE;
+  return Handle==vol || SameDevicePath(Handle,vol);
+}
 static BOOLEAN GuPayloadEsp(EFI_HANDLE Handle) {
   static const EFI_GUID guid={KOH_PAYLOAD_ESP_GUID};
   /* Partition NUMBER is not pinned: diskpart renumbered the payload from the
@@ -221,12 +235,13 @@ static EFI_STATUS Metadata(EFI_FILE_PROTOCOL *File,BOOLEAN Directory,UINTN Expec
   return EFI_SUCCESS;
 }
 EFI_STATUS GuIoOpen(EFI_HANDLE Image,EFI_SYSTEM_TABLE *St) {
-  Table=St;BootDeviceHandle=NULL;Root=Parent=Run=Report=NULL;LogFault=FALSE;memset(GuAssets,0,sizeof(GuAssets));
+  Table=St;BootDeviceHandle=NULL;PayloadDeviceHandle=NULL;Root=Parent=Run=Report=NULL;LogFault=FALSE;memset(GuAssets,0,sizeof(GuAssets));
   EFI_LOADED_IMAGE_PROTOCOL *loaded=NULL;EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs=NULL;
   EFI_STATUS status=Table->BootServices->HandleProtocol(Image,&LoadedGuid,(VOID **)&loaded);
   if(EFI_ERROR(status) || !loaded || !(UsbPath(loaded->DeviceHandle) || GuLocalEsp(loaded->DeviceHandle) ||
     GuPayloadEsp(loaded->DeviceHandle)))return EFI_UNSUPPORTED;
   BootDeviceHandle=loaded->DeviceHandle;
+  PayloadDeviceHandle=loaded->DeviceHandle;
   status=Table->BootServices->HandleProtocol(loaded->DeviceHandle,&FsGuid,(VOID **)&fs);
   if(EFI_ERROR(status) || !fs)return EFI_UNSUPPORTED;
   status=fs->OpenVolume(fs,&Root);if(EFI_ERROR(status) || !Root)return EFI_DEVICE_ERROR;
@@ -263,7 +278,7 @@ EFI_STATUS GuIoOpen(EFI_HANDLE Image,EFI_SYSTEM_TABLE *St) {
         pparent->Close(pparent);proot->Close(proot);Root=NULL;
         Table->BootServices->FreePool(hs);return EFI_DEVICE_ERROR;
       }
-      Root=proot;Parent=pparent;status=EFI_SUCCESS;
+      Root=proot;Parent=pparent;PayloadDeviceHandle=hs[chosen];status=EFI_SUCCESS;
     }
     Table->BootServices->FreePool(hs);
     if(EFI_ERROR(status))return EFI_NOT_FOUND;
@@ -290,6 +305,9 @@ EFI_STATUS GuIoOpen(EFI_HANDLE Image,EFI_SYSTEM_TABLE *St) {
       GU_APP_VERSION,(unsigned)slot,(unsigned)slot,GU_APP_VERSION,(unsigned)GU_BOARD_ID,(unsigned)GU_BOARD_SUBSYSTEM,
       (unsigned)GU_BOARD_SEGMENT,(unsigned)GU_BOARD_BUS,(unsigned)GU_BOARD_DEVICE,(unsigned)GU_BOARD_FUNCTION,
       GU_ARCH_TURING?"TURING":(GU_ARCH_ADA?"ADA":"AMPERE"),KOH_UNATTENDED_AUTOFIRE?"unattended":"manual");
+    if(GU_BOARD_SUBSYSTEM_ALT!=GU_BOARD_SUBSYSTEM) {
+      GuLog("Profile dual-pinned subsystem: PRIMARY=%#x ALT=%#x\n",(unsigned)GU_BOARD_SUBSYSTEM,(unsigned)GU_BOARD_SUBSYSTEM_ALT);
+    }
     GuLogText("PIO readback is not an execution gate. This path does not independently verify TCM contents; FWSEC scratch/WPR results are required.\n");
     return GuLogReady()?EFI_SUCCESS:EFI_DEVICE_ERROR;
   }
@@ -387,23 +405,25 @@ VOID GuCloseLogForHalt(VOID) {
   EFI_FILE_PROTOCOL **files[]={&Report,&Run,&Parent,&Root};
   BOOLEAN saved_retained=Gu.retained;
   Gu.retained=FALSE;
-  BootDeviceHandle=NULL;
   for(UINTN i=0;i<4;i++)if(*files[i]) {
     EFI_FILE_PROTOCOL *file=*files[i];*files[i]=NULL;
     file->Flush(file);
     file->Close(file);
   }
+  FlushPayloadBlocks();
+  BootDeviceHandle=NULL;PayloadDeviceHandle=NULL;
   Gu.retained=saved_retained;
 }
 EFI_STATUS GuIoClose(VOID) {
   EFI_FILE_PROTOCOL **files[]={&Report,&Run,&Parent,&Root};EFI_STATUS result=EFI_SUCCESS;
   if(!GuSafeToReturn())return EFI_ACCESS_DENIED;
-  BootDeviceHandle=NULL;
   for(UINTN i=0;i<4;i++)if(*files[i]) {
     /* EFI_FILE_PROTOCOL.Close invalidates the handle even on error; close all handles and preserve first error. */
     EFI_FILE_PROTOCOL *file=*files[i];*files[i]=NULL;
     EFI_STATUS status=file->Close(file);
     if(EFI_ERROR(status) && !EFI_ERROR(result))result=status;
   }
+  FlushPayloadBlocks();
+  PayloadDeviceHandle=NULL;
   return result;
 }

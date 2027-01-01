@@ -7,7 +7,7 @@ VOID GuInit(EFI_BOOT_SERVICES *Bs, EFI_PCI_IO_PROTOCOL *Pci) {
 }
 BOOLEAN GuTargetConfig(const UINT32 *C, UINTN S, UINTN B, UINTN D, UINTN F) {
   return C && S==GU_BOARD_SEGMENT && B==GU_BOARD_BUS && D==GU_BOARD_DEVICE && F==GU_BOARD_FUNCTION && C[0]==GU_BOARD_ID &&
-    (GU_BOARD_SUBSYSTEM==0U || C[11]==GU_BOARD_SUBSYSTEM) && (C[2]>>24)==3 && !((C[3]>>16)&0x7f);
+    GuSubsysMatches(C[11]) && (C[2]>>24)==3 && !((C[3]>>16)&0x7f);
 }
 BOOLEAN GuSafeToReturn(VOID) {
   return !Gu.retained && !Gu.master_attributes_pending &&
@@ -31,46 +31,33 @@ EFI_STATUS GuDmaAllocate(UINTN N, VOID **C, UINT64 *D) {
   if(!N || N>(128U<<20) || Gu.fault || Gu.retained || !Gu.pci || !Gu.owned)return EFI_INVALID_PARAMETER;
   Entry=GuAlloc(sizeof(*Entry));if(!Entry)return EFI_OUT_OF_RESOURCES;
   Entry->pages=(N+4095)/4096;Entry->bytes=Entry->pages*4096;
-#if defined(GU_ARCH_TURING) && GU_ARCH_TURING
-  {
-    EFI_PHYSICAL_ADDRESS HighAddr=0xffffffffffULL;
-    EFI_STATUS AllocStatus=(Gu.bs && Gu.bs->AllocatePages)
-      ? Gu.bs->AllocatePages(AllocateMaxAddress,EfiBootServicesData,Entry->pages,&HighAddr)
-      : EFI_UNSUPPORTED;
-    if(!EFI_ERROR(AllocStatus) && HighAddr>=0x100000000ULL) {
-      Entry->cpu=(VOID *)(UINTN)HighAddr;
-      Entry->via_bs_pages=TRUE;
-      Status=EFI_SUCCESS;
-    } else {
-      if(!EFI_ERROR(AllocStatus) && HighAddr<0x100000000ULL && Gu.bs && Gu.bs->FreePages)
-        Gu.bs->FreePages(HighAddr,Entry->pages);
-      Status=Gu.pci->AllocateBuffer(Gu.pci,AllocateAnyPages,EfiBootServicesData,
-        Entry->pages,&Entry->cpu,0);
+  /* If 64-bit UEFI GOP left DUAL_ADDRESS_CYCLE enabled on PciIo, EDK2 PciBusDxe
+     allocates DMA buffers above 4 GiB, which fails the 32-bit DMA guard below. */
+  if(Gu.pci->Attributes) {
+    UINT64 cur_attr=0;
+    if(!EFI_ERROR(Gu.pci->Attributes(Gu.pci,EfiPciIoAttributeOperationGet,0,&cur_attr)) &&
+       (cur_attr&EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE)) {
+      Gu.pci->Attributes(Gu.pci,EfiPciIoAttributeOperationDisable,
+        EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE,NULL);
     }
   }
-#else
   Status=Gu.pci->AllocateBuffer(Gu.pci,AllocateAnyPages,EfiBootServicesData,
     Entry->pages,&Entry->cpu,0);
-#endif
   if(EFI_ERROR(Status) || !Entry->cpu) {GuFree(Entry);return EFI_ERROR(Status)?Status:EFI_OUT_OF_RESOURCES;}
   memset(Entry->cpu,0,Entry->bytes);Mapped=Entry->bytes;
   Status=Gu.pci->Map(Gu.pci,EfiPciIoOperationBusMasterCommonBuffer,Entry->cpu,
     &Mapped,&Entry->dma,&Entry->mapping);
   if(!EFI_ERROR(Status))Entry->mapped=TRUE;
-  {
-    UINT64 DmaLimit = (GU_ARCH_TURING) ? 0xffffffffffULL : 0xffffffffULL;
-    if(EFI_ERROR(Status) || Mapped!=Entry->bytes || !Entry->dma ||
-       (Entry->dma&4095) || Entry->dma>DmaLimit || Entry->bytes-1>DmaLimit-Entry->dma) {
-      if(!EFI_ERROR(Status))Status=EFI_UNSUPPORTED;
-      if(Entry->mapped && EFI_ERROR(Gu.pci->Unmap(Gu.pci,Entry->mapping))) {
-        Entry->next=Gu.allocations;Gu.allocations=Entry;Gu.retained=TRUE;return Status;
-      }
-      if(Entry->via_bs_pages ? (!Gu.bs || !Gu.bs->FreePages || EFI_ERROR(Gu.bs->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)Entry->cpu,Entry->pages)))
-                             : EFI_ERROR(Gu.pci->FreeBuffer(Gu.pci,Entry->pages,Entry->cpu))) {
-        Entry->mapped=FALSE;Entry->next=Gu.allocations;Gu.allocations=Entry;Gu.retained=TRUE;return Status;
-      }
-      GuFree(Entry);return Status;
+  if(EFI_ERROR(Status) || Mapped!=Entry->bytes || !Entry->dma ||
+     (Entry->dma&4095) || Entry->dma>0xffffffffULL || Entry->bytes-1>0xffffffffULL-Entry->dma) {
+    if(!EFI_ERROR(Status))Status=EFI_UNSUPPORTED;
+    if(Entry->mapped && EFI_ERROR(Gu.pci->Unmap(Gu.pci,Entry->mapping))) {
+      Entry->next=Gu.allocations;Gu.allocations=Entry;Gu.retained=TRUE;return Status;
     }
+    if(EFI_ERROR(Gu.pci->FreeBuffer(Gu.pci,Entry->pages,Entry->cpu))) {
+      Entry->mapped=FALSE;Entry->next=Gu.allocations;Gu.allocations=Entry;Gu.retained=TRUE;return Status;
+    }
+    GuFree(Entry);return Status;
   }
   Entry->next=Gu.allocations;Gu.allocations=Entry;Gu.dma_count++;
   *C=Entry->cpu;*D=Entry->dma;
@@ -90,9 +77,7 @@ EFI_STATUS GuDmaFree(VOID *C, UINT64 D) {
     if(EFI_ERROR(Status)) {Gu.retained=TRUE;return Status;}
     Entry->mapped=FALSE;
   }
-  Status=Entry->via_bs_pages
-    ? ((Gu.bs && Gu.bs->FreePages) ? Gu.bs->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)Entry->cpu,Entry->pages) : EFI_UNSUPPORTED)
-    : Gu.pci->FreeBuffer(Gu.pci,Entry->pages,Entry->cpu);
+  Status=Gu.pci->FreeBuffer(Gu.pci,Entry->pages,Entry->cpu);
   if(EFI_ERROR(Status)) {Gu.retained=TRUE;return Status;}
   *Link=Entry->next;GuFree(Entry);if(Gu.dma_count)Gu.dma_count--;return EFI_SUCCESS;
 }
@@ -227,7 +212,7 @@ EFI_STATUS GuSavePci(VOID) {
   if(Gu.saved || Gu.fault || !Gu.owned || Gu.pcie_cap<0x40 || Gu.pcie_cap>0xd4)return EFI_NOT_READY;
   for(I=0;I<64;I++)
     if(EFI_ERROR(GuConfigRead(EfiPciIoWidthUint32,(UINT32)I*4,&Gu.saved_config[I])))return EFI_DEVICE_ERROR;
-  if(Gu.saved_config[0]!=GU_BOARD_ID || (GU_BOARD_SUBSYSTEM!=0U && Gu.saved_config[11]!=GU_BOARD_SUBSYSTEM) ||
+  if(Gu.saved_config[0]!=GU_BOARD_ID || !GuSubsysMatches(Gu.saved_config[11]) ||
      (Gu.saved_config[1]&4))return EFI_ACCESS_DENIED;
   if(EFI_ERROR(GuConfigRead(EfiPciIoWidthUint16,Gu.pcie_cap+8,&Gu.saved_devctl)))return EFI_DEVICE_ERROR;
   if(Gu.saved_devctl&0x8000)return EFI_NOT_READY;
@@ -260,7 +245,9 @@ EFI_STATUS GuFlr(VOID) {
   for(Wait=0;Wait<=1000000;Wait+=1000) {
     EFI_STATUS Status=RawRead(EfiPciIoWidthUint32,0,&Identity);
     if(!EFI_ERROR(Status) && Identity==GU_BOARD_ID)return EFI_SUCCESS;
-    if(!EFI_ERROR(Status) && Identity!=0xffffffffU && Identity!=0)break;
+    /* Keep polling on 0xffffffff (UR/link retraining), 0x00000000, or PCIe CRS
+       Software Visibility (0xffff0001, vendor ID 0x0001) while FLR finishes. */
+    if(!EFI_ERROR(Status) && Identity!=0xffffffffU && Identity!=0 && (Identity&0xffffU)!=0x0001U)break;
     if(Wait<1000000)GuStall(1000);
   }
   Gu.fault=TRUE;return EFI_DEVICE_ERROR;

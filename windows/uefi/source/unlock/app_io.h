@@ -7,6 +7,7 @@ VOID GuCloseLogForHalt(VOID);
 VOID GuCheckpointReport(VOID);
 BOOLEAN GuLocalEsp(EFI_HANDLE Handle);
 BOOLEAN GuIsBootVolume(EFI_HANDLE Handle);
+BOOLEAN GuIsPayloadVolume(EFI_HANDLE Handle);
 EFI_STATUS GuLoadAssets(VOID);
 EFI_STATUS GuSavePromDump(const VOID *Data,UINTN Size);
 VOID GuReleaseAssets(VOID);

@@ -759,6 +759,7 @@ class UniversalUnlockApp(tk.Tk):
                 # Copy all GPU fields including vbios_version and verification_sources
                 for k in (
                     "gpu_name", "gpu_uuid", "pci_bdf", "board_id_hex", "subsystem_id_hex",
+                    "subsystem_alt_hex", "nvml_subsystem_id_hex", "subsystem_mismatch",
                     "segment_hex", "bus_hex", "device_hex", "function_hex", "die_name",
                     "chip_id_hex", "is_ada", "is_mobile", "support_tier", "vram_mib", "vram_min_hex",
                     "vram_max_hex", "vbios_version", "power_default_w", "power_min_w",
@@ -773,6 +774,12 @@ class UniversalUnlockApp(tk.Tk):
                 self.var_chip_id.set(g["chip_id_hex"])
                 self.var_vram_min.set(g["vram_min_hex"])
                 self.var_vram_max.set(g["vram_max_hex"])
+                if g.get("subsystem_mismatch"):
+                    self.log(
+                        f"[WARN] Subsystem ID mismatch on {g['gpu_name']} ({g['pci_bdf']}): "
+                        f"hardware PCI.sys 0x2C={g['subsystem_id_hex']} vs NVML={g.get('nvml_subsystem_id_hex')}. "
+                        "Using hardware PCI.sys ID with dual-pinned fallback."
+                    )
                 self._on_die_changed()
                 self._update_power_btn_state()
                 self._refresh_benchmark_table()
@@ -874,6 +881,13 @@ class UniversalUnlockApp(tk.Tk):
                             f"BDF={info['pci_bdf']} | PCI={info['board_id_hex']} | Subsys={info['subsystem_id_hex']} | "
                             f"VRAM={info['vram_mib']} MiB | ESP={info['esp_guid']} ({info['esp_disk_part']})"
                         )
+                        for g in gpus:
+                            if g.get("subsystem_mismatch"):
+                                self.log(
+                                    f"[WARN] Subsystem ID mismatch on GPU #{g['index']} {g['gpu_name']} ({g['pci_bdf']}): "
+                                    f"Windows PCI.sys 0x2C={g['subsystem_id_hex']} vs NVML={g.get('nvml_subsystem_id_hex')}. "
+                                    "Hardware PCI.sys ID selected (dual-pinned with NVML ID for pre-boot reliability)."
+                                )
                     else:
                         self.log("[WARN] No supported NVIDIA Ada/Ampere/Turing GPU detected on this host.")
                     if info.get("code12_auto_recovered"):
@@ -943,12 +957,13 @@ class UniversalUnlockApp(tk.Tk):
     def _collect_profile_cfg(self) -> dict[str, Any]:
         die = self.var_die.get().strip()
         _, is_ada = core_detector.CHIP_BY_PMC.get(die, (0, False))
-        return {
+        subsys_str = self.var_subsys_id.get().strip()
+        cfg = {
             "gpu_name": self.var_gpu_name.get().strip(),
             "die_name": die,
             "is_ada": is_ada,
             "board_id_hex": self.var_board_id.get().strip(),
-            "subsystem_id_hex": self.var_subsys_id.get().strip(),
+            "subsystem_id_hex": subsys_str,
             "segment_hex": self.hw_info.get("segment_hex", "0x0"),
             "bus_hex": self.var_bus.get().strip(),
             "device_hex": self.hw_info.get("device_hex", "0x0"),
@@ -962,6 +977,9 @@ class UniversalUnlockApp(tk.Tk):
             "rom_sha256": "AUTO",
             "unattended_autofire": True,
         }
+        if self.hw_info.get("subsystem_alt_hex") and subsys_str.lower() == str(self.hw_info.get("subsystem_id_hex") or "").lower():
+            cfg["subsystem_alt_hex"] = self.hw_info["subsystem_alt_hex"]
+        return cfg
 
     def action_install_deps(self) -> None:
         if self.busy:
@@ -1027,6 +1045,7 @@ class UniversalUnlockApp(tk.Tk):
                 "is_ada": is_ada,
                 "board_id_hex": g["board_id_hex"],
                 "subsystem_id_hex": g["subsystem_id_hex"],
+                "subsystem_alt_hex": g.get("subsystem_alt_hex") or g["subsystem_id_hex"],
                 "segment_hex": g["segment_hex"],
                 "bus_hex": g["bus_hex"],
                 "device_hex": g["device_hex"],

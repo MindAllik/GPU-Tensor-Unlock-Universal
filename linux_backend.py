@@ -82,13 +82,13 @@ def detect_os_release(os_release_path: Path | None = None) -> dict[str, str]:
     tokens = f"{distro_id} {id_like}".split()
     family = "generic"
     for tok in tokens:
-        if tok in ("arch", "manjaro", "endeavouros", "cachyos"):
+        if tok in ("arch", "manjaro", "endeavouros", "cachyos", "garuda", "steamos"):
             family = "arch"
             break
         if tok in ("debian", "ubuntu", "linuxmint", "pop"):
             family = "debian"
             break
-        if tok in ("fedora", "rhel", "centos", "rocky", "almalinux", "opensuse"):
+        if tok in ("fedora", "nobara", "bazzite", "rhel", "centos", "rocky", "almalinux", "opensuse", "opensuse-tumbleweed", "opensuse-leap"):
             family = "rpm"
             break
 
@@ -100,25 +100,129 @@ def detect_os_release(os_release_path: Path | None = None) -> dict[str, str]:
     }
 
 
-def detect_initramfs_and_bootloader() -> dict[str, str]:
-    """Detect active initramfs generator and bootloader on the Linux host."""
+def _read_efi_loader_info() -> str:
+    """Read the systemd Boot Loader Interface LoaderInfo EFI variable if present (world-readable)."""
+    efivar = Path("/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
+    try:
+        if efivar.is_file():
+            raw = efivar.read_bytes()
+            if len(raw) > 4:
+                return raw[4:].decode("utf-16-le", errors="ignore").replace("\x00", "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _probe_bootctl_is_installed() -> bool | None:
+    """Query `bootctl is-installed` to distinguish active systemd-boot from GRUB2+BLS hosts."""
+    if not shutil.which("bootctl"):
+        return None
+    try:
+        res = subprocess.run(
+            ["bootctl", "is-installed"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        out = ((res.stdout or "") + " " + (res.stderr or "")).strip().lower()
+        if res.returncode == 0:
+            if "no" in out.split():
+                return False
+            return True
+        if "no" in out.split():
+            return False
+    except Exception:
+        pass
+    return None
+
+
+def detect_initramfs_and_bootloader(
+    which_fn: Callable[[str], str | None] | None = None,
+    exists_fn: Callable[[Path], bool] | None = None,
+    cmdline_text: str | None = None,
+    loader_info_text: str | None = None,
+    bootctl_installed_fn: Callable[[], bool | None] | None = None,
+) -> dict[str, str]:
+    """Detect active initramfs generator and bootloader on the Linux host.
+
+    Carefully distinguishes Fedora / Nobara / RHEL GRUB2+BLS (which ships `bootctl` and
+    `/boot/loader/entries/` while actually booting through GRUB2 with `BOOT_IMAGE=`) from
+    a real `systemd-boot` installation.
+    """
+    _which = which_fn if which_fn is not None else shutil.which
+    _exists = exists_fn if exists_fn is not None else (lambda p: p.exists())
+
     initramfs = "unknown"
-    if shutil.which("mkinitcpio") or Path("/etc/mkinitcpio.conf").exists():
+    if _which("mkinitcpio") or _exists(Path("/etc/mkinitcpio.conf")):
         initramfs = "mkinitcpio"
-    elif shutil.which("update-initramfs") or Path("/usr/share/initramfs-tools").exists():
+    elif _which("update-initramfs") or _exists(Path("/usr/share/initramfs-tools")):
         initramfs = "initramfs-tools"
-    elif shutil.which("dracut") or Path("/usr/lib/dracut").exists():
+    elif _which("dracut") or _exists(Path("/usr/lib/dracut")):
         initramfs = "dracut"
 
+    if loader_info_text is None:
+        loader_info = _read_efi_loader_info()
+    else:
+        loader_info = loader_info_text
+
+    if cmdline_text is None:
+        try:
+            cmdline = Path("/proc/cmdline").read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            cmdline = ""
+    else:
+        cmdline = cmdline_text
+
+    has_boot_image = "BOOT_IMAGE=" in cmdline
+    has_grubby = bool(_which("grubby"))
+    has_rpm_release = _exists(Path("/etc/fedora-release")) or _exists(Path("/etc/redhat-release"))
+    has_grub_files = (
+        _exists(Path("/etc/default/grub"))
+        or bool(_which("update-grub"))
+        or bool(_which("grub-mkconfig"))
+        or bool(_which("grub2-mkconfig"))
+    )
+    has_sdboot_loader_conf = any(
+        _exists(p)
+        for p in (
+            Path("/boot/loader/loader.conf"),
+            Path("/efi/loader/loader.conf"),
+            Path("/boot/efi/loader/loader.conf"),
+        )
+    )
+
     bootloader = "unknown"
-    if shutil.which("bootctl") and (Path("/boot/loader/entries").exists() or Path("/efi/loader/entries").exists()):
+    if "systemd-boot" in loader_info.lower():
         bootloader = "systemd-boot"
-    elif shutil.which("grubby") and Path("/etc/fedora-release").exists():
-        bootloader = "grubby (GRUB2)"
-    elif Path("/etc/default/grub").exists() or shutil.which("update-grub") or shutil.which("grub-mkconfig"):
-        bootloader = "GRUB2"
-    elif shutil.which("kernelstub"):
-        bootloader = "kernelstub"
+    elif has_boot_image:
+        # GRUB2 (including Fedora/Nobara/RHEL GRUB2+BLS) sets BOOT_IMAGE=; systemd-boot never does.
+        if has_grubby and (has_rpm_release or _exists(Path("/boot/loader/entries")) or has_grub_files):
+            bootloader = "grubby (GRUB2)"
+        elif has_grub_files:
+            bootloader = "GRUB2"
+        elif has_grubby:
+            bootloader = "grubby (GRUB2)"
+    else:
+        sdboot_installed: bool | None = None
+        if _which("bootctl"):
+            sdboot_installed = (
+                bootctl_installed_fn() if bootctl_installed_fn is not None else _probe_bootctl_is_installed()
+            )
+        if sdboot_installed is True:
+            bootloader = "systemd-boot"
+        elif (
+            sdboot_installed is not False
+            and _which("bootctl")
+            and has_sdboot_loader_conf
+            and not (has_grubby and has_rpm_release)
+        ):
+            bootloader = "systemd-boot"
+        elif has_grubby and (has_rpm_release or _exists(Path("/boot/loader/entries"))):
+            bootloader = "grubby (GRUB2)"
+        elif has_grub_files:
+            bootloader = "GRUB2"
+        elif _which("kernelstub"):
+            bootloader = "kernelstub"
 
     return {
         "initramfs": initramfs,
@@ -466,7 +570,7 @@ def build_all_linux_firmware_assets(
                             if ef is None:
                                 continue
                             raw = ef.read()
-                            if core_detector.sha256_bytes(raw) != tsha and not target_c.endswith("_TU102.c"):
+                            if core_detector.sha256_bytes(raw) != tsha:
                                 raise ValueError(f"SHA-256 mismatch for {target_c}")
                             (cache_dir / target_c).write_bytes(raw)
                             c_texts[target_c] = raw.decode("ascii")
@@ -528,11 +632,20 @@ def format_bootloader_instructions(boot_option: str, distro_family: str, bootloa
             f"     {boot_option}",
             "  3. Power off completely (cold shutdown), wait 15-30s, and boot.",
         ])
-    elif distro_family == "rpm" or "grubby" in bootloader:
+    elif "grubby" in bootloader or (distro_family == "rpm" and bootloader == "unknown"):
         lines.extend([
-            "[Fedora / RHEL — grubby]",
+            "[Fedora / Nobara / RHEL — grubby]",
             f'  sudo grubby --update-kernel=ALL --args="{boot_option}"',
-            f'  # To roll back later: sudo grubby --update-kernel=ALL --remove-args="{boot_option}"',
+            f'  # Or current kernel only: sudo grubby --update-kernel="/boot/vmlinuz-$(uname -r)" --args="{boot_option}"',
+            f'  # To roll back later:    sudo grubby --update-kernel=ALL --remove-args="{boot_option}"',
+        ])
+    elif distro_family == "rpm":
+        lines.extend([
+            "[openSUSE / RPM — GRUB2]",
+            f'  1. Add inside GRUB_CMDLINE_LINUX_DEFAULT quotes in /etc/default/grub:',
+            f'     {boot_option}',
+            "  2. Regenerate GRUB2 config:",
+            "     sudo grub2-mkconfig -o /boot/grub2/grub.cfg",
         ])
     elif distro_family == "arch":
         lines.extend([
@@ -571,6 +684,7 @@ def get_distro_deps_command(distro_family: str, kernel_release: str | None = Non
 
 def _run_privileged_shell(script_cmd: str, log_fn: Callable[[str], None]) -> int:
     """Run a privileged command via root, passwordless sudo, or pkexec."""
+    has_gui_session = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         cmd = ["bash", "-c", script_cmd]
     elif shutil.which("sudo"):
@@ -578,13 +692,13 @@ def _run_privileged_shell(script_cmd: str, log_fn: Callable[[str], None]) -> int
         chk = subprocess.run(["sudo", "-n", "true"], capture_output=True)
         if chk.returncode == 0:
             cmd = ["sudo", "bash", "-c", script_cmd]
-        elif shutil.which("pkexec") and os.environ.get("DISPLAY"):
+        elif shutil.which("pkexec") and has_gui_session:
             cmd = ["pkexec", "bash", "-c", script_cmd]
         else:
             log_fn("[INFO] Interactive sudo password required. Run the printed command in your terminal:")
             log_fn(f"  sudo bash -c {shlex.quote(script_cmd)}")
             return 126
-    elif shutil.which("pkexec") and os.environ.get("DISPLAY"):
+    elif shutil.which("pkexec") and has_gui_session:
         cmd = ["pkexec", "bash", "-c", script_cmd]
     else:
         log_fn("[ERROR] Neither root privileges nor sudo/pkexec found.")
@@ -611,10 +725,10 @@ def install_linux_dkms_and_firmware(
         rebuild_cmd = "mkinitcpio -P"
     elif initramfs_tool == "dracut":
         hook_target = "install-dracut"
-        rebuild_cmd = "dracut --regenerate-all --force"
+        rebuild_cmd = 'dracut --force --kver "$(uname -r)"'
     else:
         hook_target = "install-initramfs-tools"
-        rebuild_cmd = "update-initramfs -u"
+        rebuild_cmd = 'update-initramfs -u -k "$(uname -r)"'
 
     rtd3_info = env_info.get("rtd3_state") or {}
     need_rtd3_disable = bool(env_info.get("is_mobile") or rtd3_info.get("rtd3_active"))
@@ -624,18 +738,23 @@ def install_linux_dkms_and_firmware(
         if need_rtd3_disable
         else ""
     )
+    q_root = shlex.quote(str(APP_ROOT))
+    q_assets = shlex.quote(str(assets_dir))
+    q_ver = shlex.quote(MODULE_VERSION)
     script_cmd = (
-        f"set -e; cd '{APP_ROOT}' && "
-        f"make ASSETS='{assets_dir}' install-dkms install-firmware install-licenses {hook_target} && "
-        f"(dkms status -m gpu-unlock -v '{MODULE_VERSION}' | grep -q . || dkms add -m gpu-unlock -v '{MODULE_VERSION}') && "
-        f"dkms build -m gpu-unlock -v '{MODULE_VERSION}' && "
-        f"dkms install -m gpu-unlock -v '{MODULE_VERSION}' --force && "
+        f"set -e; cd {q_root} && "
+        f"make ASSETS={q_assets} install-dkms install-firmware install-licenses {hook_target} && "
+        f"(dkms status -m gpu-unlock -v {q_ver} | grep -q . || dkms add -m gpu-unlock -v {q_ver}) && "
+        f'dkms build -m gpu-unlock -v {q_ver} -k "$(uname -r)" && '
+        f'dkms install -m gpu-unlock -v {q_ver} -k "$(uname -r)" --force && '
         f"{rtd3_cmd}"
         f"{rebuild_cmd}"
     )
     log_fn("-" * 76)
     log_fn("[INSTALL] Staging DKMS module, firmware (/usr/lib/firmware/gpu-unlock/610.43.03), and initramfs hook...")
     rc = _run_privileged_shell(script_cmd, log_fn)
+    if rc not in (0, 126):
+        log_fn(f"[ERROR] DKMS / initramfs installation failed with exit code {rc}.")
     boot_opt = env_info.get("linux_boot_option", "gpu_unlock.targets=<PCI_BDF>")
     boot_guide = format_bootloader_instructions(
         boot_opt,
@@ -691,28 +810,40 @@ def export_linux_bundle_to_folder(
         env_info.get("bootloader", "GRUB2"),
     )
 
+    q_ver = shlex.quote(MODULE_VERSION)
+    q_boot_msg = shlex.quote(f"Add kernel parameter: {boot_opt}")
     install_sh = bundle_dir / "install_bundle_root.sh"
     install_sh.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         'cd "$(dirname "$0")"\n'
-        f'make ASSETS="$(pwd)/prebuilt_assets" install-dkms install-firmware install-licenses\n'
+        'KVER="$(uname -r)"\n'
+        'make ASSETS="$(pwd)/prebuilt_assets" install-dkms install-firmware install-licenses\n'
         "if command -v mkinitcpio >/dev/null 2>&1; then\n"
         "    make install-mkinitcpio\n"
-        "     INITRAMFS_CMD='mkinitcpio -P'\n"
+        "    INITRAMFS_TOOL='mkinitcpio'\n"
+        "elif command -v update-initramfs >/dev/null 2>&1; then\n"
+        "    make install-initramfs-tools\n"
+        "    INITRAMFS_TOOL='initramfs-tools'\n"
         "elif command -v dracut >/dev/null 2>&1; then\n"
         "    make install-dracut\n"
-        "    INITRAMFS_CMD='dracut --regenerate-all --force'\n"
+        "    INITRAMFS_TOOL='dracut'\n"
         "else\n"
         "    make install-initramfs-tools\n"
-        "    INITRAMFS_CMD='update-initramfs -u'\n"
+        "    INITRAMFS_TOOL='initramfs-tools'\n"
         "fi\n"
-        f"dkms status -m gpu-unlock -v '{MODULE_VERSION}' | grep -q . || dkms add -m gpu-unlock -v '{MODULE_VERSION}'\n"
-        f"dkms build -m gpu-unlock -v '{MODULE_VERSION}'\n"
-        f"dkms install -m gpu-unlock -v '{MODULE_VERSION}' --force\n"
-        "eval \"$INITRAMFS_CMD\"\n"
+        f"dkms status -m gpu-unlock -v {q_ver} | grep -q . || dkms add -m gpu-unlock -v {q_ver}\n"
+        f'dkms build -m gpu-unlock -v {q_ver} -k "$KVER"\n'
+        f'dkms install -m gpu-unlock -v {q_ver} -k "$KVER" --force\n'
+        'if [ "$INITRAMFS_TOOL" = "mkinitcpio" ]; then\n'
+        "    mkinitcpio -P\n"
+        'elif [ "$INITRAMFS_TOOL" = "dracut" ]; then\n'
+        '    dracut --force --kver "$KVER"\n'
+        "else\n"
+        '    update-initramfs -u -k "$KVER"\n'
+        "fi\n"
         "echo '[SUCCESS] gpu_unlock DKMS + firmware + initramfs installed.'\n"
-        f"echo 'Add kernel parameter: {boot_opt}'\n",
+        f"printf '%s\\n' {q_boot_msg}\n",
         encoding="utf-8",
     )
     try:
@@ -730,7 +861,18 @@ def parse_linux_kernel_log_text(raw_log: str, expected_bdf: str | None = None) -
     """Parse dmesg / journalctl -k output for gpu_unlock transaction stages and post-FLR verification."""
     lines = [
         ln for ln in raw_log.splitlines()
-        if any(tok in ln for tok in ("gpu_unlock", "AD102 payload", "post-FLR SEC2", "selector result", "FWSEC:"))
+        if any(
+            tok in ln
+            for tok in (
+                "gpu_unlock",
+                "AD102 payload",
+                "TU102 payload",
+                "post-FLR SEC2",
+                "post-unlock Turing SEC2",
+                "selector result",
+                "FWSEC:",
+            )
+        )
     ]
     if expected_bdf:
         bdf_low = expected_bdf.lower()
@@ -746,10 +888,16 @@ def parse_linux_kernel_log_text(raw_log: str, expected_bdf: str | None = None) -
         }
 
     entry_line = next((ln for ln in reversed(lines) if "entry: plm=" in ln), "")
-    payload_line = next((ln for ln in reversed(lines) if "AD102 payload result:" in ln), "")
+    payload_line = next(
+        (ln for ln in reversed(lines) if "AD102 payload result:" in ln or "TU102 payload result:" in ln),
+        "",
+    )
     ss0_line = next((ln for ln in reversed(lines) if "selector result: SS0=" in ln or "selector read: SS0=" in ln), "")
     ss1_line = next((ln for ln in reversed(lines) if "selector result: SS1=" in ln or "selector read: SS1=" in ln), "")
-    flr_line = next((ln for ln in reversed(lines) if "post-FLR SEC2 reset released" in ln), "")
+    flr_line = next(
+        (ln for ln in reversed(lines) if "post-FLR SEC2 reset released" in ln or "post-unlock Turing SEC2 reset released" in ln),
+        "",
+    )
     final_line = next((ln for ln in reversed(lines) if "gpu_unlock: unlocked" in ln or "gpu_unlock: unlock failed" in ln), "")
 
     unlocked = bool(
@@ -824,33 +972,36 @@ def build_and_apply_linux_unlock(
         return res
 
     assets_dir = build_all_linux_firmware_assets(log_fn=log_fn)
+    q_root = shlex.quote(str(APP_ROOT))
+    q_assets = shlex.quote(str(assets_dir))
+    q_ver = shlex.quote(MODULE_VERSION)
     script_cmd = (
-        f"set -e; cd '{APP_ROOT}' && "
-        f"make ASSETS='{assets_dir}' install-dkms install-firmware install-licenses && "
-        f"(dkms status -m gpu-unlock -v '{MODULE_VERSION}' | grep -q . || dkms add -m gpu-unlock -v '{MODULE_VERSION}') && "
-        f"dkms build -m gpu-unlock -v '{MODULE_VERSION}' && "
-        f"dkms install -m gpu-unlock -v '{MODULE_VERSION}' --force && "
+        f"set -e; cd {q_root} && "
+        f"make ASSETS={q_assets} install-dkms install-firmware install-licenses && "
+        f"(dkms status -m gpu-unlock -v {q_ver} | grep -q . || dkms add -m gpu-unlock -v {q_ver}) && "
+        f'dkms build -m gpu-unlock -v {q_ver} -k "$(uname -r)" && '
+        f'dkms install -m gpu-unlock -v {q_ver} -k "$(uname -r)" --force && '
         f"(lsmod | grep -q '^gpu_unlock' && rmmod gpu_unlock || true) && "
         f"{modprobe_cmd}"
     )
     log_fn("-" * 76)
     log_fn(f"[APPLY] Installing firmware + building gpu_unlock.ko + executing live: {modprobe_cmd}")
     rc = _run_privileged_shell(script_cmd, log_fn)
-    if rc != 0:
-        log_fn(
-            "[WARN] Live modprobe returned non-zero (card may have bound to nvidia). "
-            "Falling back to staging early-boot initramfs hook..."
-        )
-        res = install_linux_dkms_and_firmware(env_info, log_fn=log_fn)
-        res["modprobe_cmd"] = modprobe_cmd
-        res["mode"] = "early_boot_initramfs"
-        return res
-    return {
-        "returncode": rc,
-        "assets_dir": str(assets_dir),
-        "modprobe_cmd": modprobe_cmd,
-        "mode": "live_modprobe",
-    }
+    if rc in (0, 126, 127):
+        return {
+            "returncode": rc,
+            "assets_dir": str(assets_dir),
+            "modprobe_cmd": modprobe_cmd,
+            "mode": "live_modprobe",
+        }
+    log_fn(
+        "[WARN] Live modprobe returned non-zero (card may have bound to nvidia). "
+        "Falling back to staging early-boot initramfs hook..."
+    )
+    res = install_linux_dkms_and_firmware(env_info, log_fn=log_fn)
+    res["modprobe_cmd"] = modprobe_cmd
+    res["mode"] = "early_boot_initramfs"
+    return res
 
 
 def unload_linux_unlock_module(log_fn: Callable[[str], None] = print) -> int:

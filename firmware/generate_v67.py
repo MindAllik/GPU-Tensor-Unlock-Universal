@@ -17,7 +17,7 @@ GSP_SHA256 = "572373620a37418f24dc16b5031c39338778c3257e48e8408de9a57291b24f3a"
 PAYLOAD_SHA256 = "2a0aa1f86d0b6afff5214d641d87d46dc98ef06ed908ff05d0ddbad5ffb7e197"
 AD102_PAYLOAD_SHA256 = "44c36b2d6b3424e53e18f3e55db85c833655de071ce66ce42749588a4a7dc8cb"
 AD102_PAYLOAD_NAME = "v67-ad102-610.43.03-four-plm.bin"
-TU102_PAYLOAD_SHA256 = "6f121ea4c482d3929032d006cf2eac644c3c63c874625a84acba8eb1631fdf60"
+TU102_PAYLOAD_SHA256 = "b0ec90294d1de3c67e024631c0a11000f281470d76eed806fc24c66b7fd1ef41"
 TU102_PAYLOAD_NAME = "v67-tu102-610.43.03.bin"
 PACKAGE_VERSION = "610.43.03-1"
 FIRMWARE_PREFIX = "usr/lib/firmware/nvidia/610.43.03/"
@@ -82,21 +82,23 @@ AD102_PATCHED_WORDS = {
     0xF9FC: 0x0000771E,
 }
 
-# Adapted from Zagitta/gpu-unlock, kernel/gpu_unlock/recipes.c (tu102_v67),
-# GPL-2.0-only, building on nlzy/turing-unlock and xrip/cmp50hx-unlock.
-# Six-write TU102 Booter frame layout with write entry 0x10b9, canary pointer
-# 0x6140, SE/CSB handshake 0x6521, cleanup gadget 0x7f27 -> 0x0ccb, and
-# clean exit 0x7ea4, opening WPR_CFG_PLM (0x001fa7cc -> 0xfffff0ff) and
-# Turing FEAT_OVR_PLM (0x00409650 -> 0xffffffff).
+# Adapted from nlzy/turing-unlock and Zagitta/gpu-unlock PR #294
+# (kernel/gpu_unlock/recipes.c, tu102_v67 / tu102-v67-2w, GPL-2.0-only).
+# Two-write TU102 Booter frame layout with write entry 0x10b9 (slots are
+# {value_off, address_off}), canary pointer 0x6140, ACR mutex 3 release
+# (0x0cbd -> 0x8e18 -> 0x0c95 -> 0x1f89 -> 0x0e85), and normal main handoff
+# 0x7ea4 (publishing MAILBOX0=0 and restoring RESET_PLM).
+# Write 1: FEAT_OVR_PLM (0x00409650 <- 0xffffffff).
+# Write 2: WPR2_ADDR_HI (0x001fa828 <- 0x00000000).
 TU102_PATCHED_WORDS = {
     0x1100: 0x00000007,
     0xF938: 0x00006140,
-    0xF940: 0x00409650,
-    0xF944: 0xFFFFFFFF,
+    0xF940: 0xFFFFFFFF,
+    0xF944: 0x00409650,
     0xF94C: 0x000010B9,
     0xF950: 0x00006140,
-    0xF958: 0x001FA828,
-    0xF95C: 0x00000000,
+    0xF958: 0x00000000,
+    0xF95C: 0x001FA828,
     0xF964: 0x000010B9,
     0xF968: 0x00006140,
     0xF974: 0x00000000,
@@ -180,7 +182,7 @@ def build_ad102_payload() -> bytes:
 
 
 def build_tu102_payload() -> bytes:
-    """Build the pinned TU102 six-slot PLM chain (0x001fa7cc + 0x00409650)."""
+    """Build the pinned TU102 two-write chain (0x00409650 <- 0xffffffff, 0x001fa828 <- 0x0)."""
     return _build_payload(TU102_PATCHED_WORDS, TU102_FILL_DWORD)
 
 

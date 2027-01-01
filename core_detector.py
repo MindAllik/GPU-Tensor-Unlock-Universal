@@ -36,7 +36,7 @@ def get_app_version() -> str:
         m = re.search(r"\*\*Version:\s*([0-9]+\.[0-9]+\.[0-9]+)\*\*", readme.read_text(encoding="utf-8", errors="replace"))
         if m:
             return m.group(1)
-    return "1.3.4"
+    return "1.3.5"
 
 
 APP_VERSION: str = get_app_version()
@@ -299,7 +299,7 @@ ASSET_SPECS_GA = {
 
 ASSET_SPECS_TU = {
     "booter_load_tu102.bin": (59224, "51507de61777cf46f3703a084cdfa896c21f6bc0c8af8f245bd09b2e9c49bf54"),
-    "v67-tu102-610.43.03.bin": (64000, "6f121ea4c482d3929032d006cf2eac644c3c63c874625a84acba8eb1631fdf60"),
+    "v67-tu102-610.43.03.bin": (64000, "b0ec90294d1de3c67e024631c0a11000f281470d76eed806fc24c66b7fd1ef41"),
     "gsp_tu10x.bin": (29352832, "73065619db9ec921d19fc4e519dd04d91a9199b525eaca9b257b89fb8c5ec52c"),
     "gsp_boot_tu102.bin": (4096, "8765694cd38beaa4e2b8b1b83a31fb7aee6cb9d8b7c6bc7a86e6d931a3a056c2"),
     "gsp_boot_desc_tu102.bin": (76, "9e7cca2cfdc5ce601b0adba39967850046108df6c2d23fff95578ca3f0ccbe01"),
@@ -391,12 +391,12 @@ AD102_PATCHED_WORDS = {
 TU102_PATCHED_WORDS: dict[int, int] = {
     0x1100: 0x00000007,
     0xF938: 0x00006140,
-    0xF940: 0x00409650,
-    0xF944: 0xFFFFFFFF,
+    0xF940: 0xFFFFFFFF,
+    0xF944: 0x00409650,
     0xF94C: 0x000010B9,
     0xF950: 0x00006140,
-    0xF958: 0x001FA828,
-    0xF95C: 0x00000000,
+    0xF958: 0x00000000,
+    0xF95C: 0x001FA828,
     0xF964: 0x000010B9,
     0xF968: 0x00006140,
     0xF974: 0x00000000,
@@ -525,6 +525,13 @@ def verify_compiled_efi_profile(efi_bytes: bytes, validated: dict[str, Any]) -> 
             raise RuntimeError(
                 f"Compiled BOOTX64.EFI does not contain target GU_BOARD_SUBSYSTEM 0x{validated['subsys_id']:08x}!"
             )
+    subsys_alt = int(validated.get('subsys_alt_id', validated['subsys_id']) or 0)
+    if subsys_alt not in (0, validated['subsys_id']):
+        alt_le = struct.pack("<I", subsys_alt)
+        if alt_le not in efi_bytes:
+            raise RuntimeError(
+                f"Compiled BOOTX64.EFI does not contain target GU_BOARD_SUBSYSTEM_ALT 0x{subsys_alt:08x}!"
+            )
     if validated.get("esp_guid") and validated["esp_guid"] != "AUTO":
         esp_bytes = guid_string_to_packed_bytes(validated["esp_guid"])
         if esp_bytes not in efi_bytes:
@@ -537,7 +544,7 @@ def verify_compiled_efi_profile(efi_bytes: bytes, validated: dict[str, Any]) -> 
             raise RuntimeError(
                 f"Compiled BOOTX64.EFI does not contain target KOH_PAYLOAD_ESP_GUID {validated['payload_esp_guid']}!"
             )
-    if validated['subsys_id'] != 0xF2941569:
+    if validated['subsys_id'] != 0xF2941569 and subsys_alt != 0xF2941569:
         if struct.pack("<I", 0xF2941569) in efi_bytes:
             raise RuntimeError(
                 "Compiled BOOTX64.EFI still contains default template subsystem 0xf2941569!"
@@ -589,6 +596,8 @@ def validate_target_profile(config: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(support["reason"])
 
     subsys_id = _parse_hex_int(config.get("subsystem_id_hex", ""), "subsystem_id_hex", 1, 0xFFFFFFFF)
+    raw_subsys_alt = str(config.get("subsystem_alt_hex", "") or "").strip()
+    subsys_alt_id = _parse_hex_int(raw_subsys_alt, "subsystem_alt_hex", 1, 0xFFFFFFFF) if raw_subsys_alt else subsys_id
     chip_id = _parse_hex_int(config.get("chip_id_hex", ""), "chip_id_hex", 0x160000A1, 0xFFFFFFFF)
     die_name = str(config.get("die_name", "")).strip()
     if die_name not in CHIP_BY_PMC:
@@ -674,6 +683,7 @@ def validate_target_profile(config: dict[str, Any]) -> dict[str, Any]:
         "support_tier": support["support_tier"],
         "board_id": board_id,
         "subsys_id": subsys_id,
+        "subsys_alt_id": subsys_alt_id,
         "chip_id": chip_id,
         "seg": seg,
         "bus": bus,
@@ -777,13 +787,161 @@ def _query_cuda_sm_info() -> dict[tuple[int, int, int], dict[str, Any]]:
     return by_loc
 
 
-def _query_windows_pnp_gpus() -> list[dict[str, Any]]:
-    """Fallback & cross-verification directly from Windows pci.sys via Get-PnpDevice."""
+def _query_windows_pnp_gpus_setupapi() -> list[dict[str, Any]]:
+    """Fast (<2 ms), zero-WMI, zero-Admin Win32 SetupAPI enumeration of present NVIDIA PCI GPUs.
+    Reads raw hardware PCI config 0x2C (SUBSYS_xxxxxxxx) directly from Windows pci.sys."""
     results: list[dict[str, Any]] = []
     if not sys.platform.startswith("win"):
         return results
+    windll = getattr(ctypes, "windll", None)
+    if windll is None or not hasattr(windll, "setupapi"):
+        return results
+
+    try:
+        setupapi = windll.setupapi
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_uint8 * 8),
+            ]
+
+        class _DEVPROPKEY(ctypes.Structure):
+            _fields_ = [("fmtid", _GUID), ("pid", ctypes.c_uint32)]
+
+        class _SP_DEVINFO_DATA(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", ctypes.c_uint32),
+                ("ClassGuid", _GUID),
+                ("DevInst", ctypes.c_uint32),
+                ("Reserved", ctypes.c_size_t),
+            ]
+
+        def _make_guid(d1: int, d2: int, d3: int, d4: tuple[int, ...]) -> _GUID:
+            return _GUID(d1, d2, d3, (ctypes.c_uint8 * 8)(*d4))
+
+        _FMT_DEV = _make_guid(0xA45C254E, 0xDF1C, 0x4EFD, (0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0))
+        _FMT_PROB = _make_guid(0x4340A6C5, 0x93FA, 0x4706, (0x97, 0x2C, 0x7B, 0x64, 0x80, 0x08, 0xA5, 0xA7))
+        DEVPKEY_Device_DeviceDesc = _DEVPROPKEY(_FMT_DEV, 2)
+        DEVPKEY_Device_Class = _DEVPROPKEY(_FMT_DEV, 9)
+        DEVPKEY_Device_FriendlyName = _DEVPROPKEY(_FMT_DEV, 14)
+        DEVPKEY_Device_BusNumber = _DEVPROPKEY(_FMT_DEV, 23)
+        DEVPKEY_Device_Address = _DEVPROPKEY(_FMT_DEV, 30)
+        DEVPKEY_Device_ProblemCode = _DEVPROPKEY(_FMT_PROB, 3)
+
+        DIGCF_PRESENT = 0x00000002
+        DIGCF_ALLCLASSES = 0x00000004
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+        setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+        setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(_SP_DEVINFO_DATA)]
+        setupapi.SetupDiEnumDeviceInfo.restype = ctypes.c_int
+        setupapi.SetupDiGetDeviceInstanceIdW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_SP_DEVINFO_DATA), ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)
+        ]
+        setupapi.SetupDiGetDeviceInstanceIdW.restype = ctypes.c_int
+        setupapi.SetupDiGetDevicePropertyW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_SP_DEVINFO_DATA), ctypes.POINTER(_DEVPROPKEY),
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32,
+        ]
+        setupapi.SetupDiGetDevicePropertyW.restype = ctypes.c_int
+        setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+        setupapi.SetupDiDestroyDeviceInfoList.restype = ctypes.c_int
+
+        hdev = setupapi.SetupDiGetClassDevsW(None, "PCI", None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
+        if not hdev or hdev == INVALID_HANDLE_VALUE:
+            return results
+
+        def _get_u32(dev_info: _SP_DEVINFO_DATA, key: _DEVPROPKEY) -> int | None:
+            ptype = ctypes.c_uint32(0)
+            val = ctypes.c_uint32(0)
+            req = ctypes.c_uint32(0)
+            ok = setupapi.SetupDiGetDevicePropertyW(
+                hdev, ctypes.byref(dev_info), ctypes.byref(key),
+                ctypes.byref(ptype), ctypes.byref(val), ctypes.sizeof(val), ctypes.byref(req), 0,
+            )
+            if ok and ptype.value == 7:  # DEVPROP_TYPE_UINT32
+                return int(val.value)
+            return None
+
+        def _get_str(dev_info: _SP_DEVINFO_DATA, key: _DEVPROPKEY) -> str:
+            ptype = ctypes.c_uint32(0)
+            buf = ctypes.create_unicode_buffer(256)
+            req = ctypes.c_uint32(0)
+            ok = setupapi.SetupDiGetDevicePropertyW(
+                hdev, ctypes.byref(dev_info), ctypes.byref(key),
+                ctypes.byref(ptype), buf, ctypes.sizeof(buf), ctypes.byref(req), 0,
+            )
+            if ok and ptype.value == 18:  # DEVPROP_TYPE_STRING
+                return (buf.value or "").strip()
+            return ""
+
+        try:
+            idx = 0
+            while True:
+                dev_info = _SP_DEVINFO_DATA()
+                dev_info.cbSize = ctypes.sizeof(_SP_DEVINFO_DATA)
+                if not setupapi.SetupDiEnumDeviceInfo(hdev, idx, ctypes.byref(dev_info)):
+                    break
+                idx += 1
+
+                id_buf = ctypes.create_unicode_buffer(512)
+                req = ctypes.c_uint32(0)
+                if not setupapi.SetupDiGetDeviceInstanceIdW(hdev, ctypes.byref(dev_info), id_buf, 512, ctypes.byref(req)):
+                    continue
+                raw_inst = (id_buf.value or "").strip()
+                m = re.match(r"^PCI\\VEN_10DE&DEV_([0-9A-F]{4})&SUBSYS_([0-9A-F]{8})", raw_inst.upper())
+                if not m:
+                    continue
+                dev16 = int(m.group(1), 16)
+                sub32 = int(m.group(2), 16)
+                bus_num = _get_u32(dev_info, DEVPKEY_Device_BusNumber)
+                if bus_num is None:
+                    continue
+                addr = _get_u32(dev_info, DEVPKEY_Device_Address) or 0
+                dev_num = (addr >> 16) & 0x1F
+                func_num = addr & 0x7
+                cls_name = _get_str(dev_info, DEVPKEY_Device_Class)
+                # Accept Display class devices and driverless 0x0302 3D controllers (func 0 in SUPPORT_MATRIX);
+                # skip HDAudio (.1), USB-C (.2), and UCSI (.3) functions.
+                if cls_name.lower() != "display" and not (func_num == 0 and dev16 in SUPPORT_MATRIX):
+                    continue
+                prob_code = _get_u32(dev_info, DEVPKEY_Device_ProblemCode) or 0
+                friendly = _get_str(dev_info, DEVPKEY_Device_FriendlyName) or _get_str(dev_info, DEVPKEY_Device_DeviceDesc) or "NVIDIA GPU"
+                results.append({
+                    "gpu_name": _enrich_generic_gpu_name(friendly, dev16),
+                    "instance_id": raw_inst,
+                    "pnp_status": "OK" if prob_code == 0 else f"Error({prob_code})",
+                    "pnp_problem_code": int(prob_code),
+                    "dev16": dev16,
+                    "board_id_hex": f"0x{dev16:04x}10de",
+                    "subsystem_id_hex": f"0x{sub32:08x}",
+                    "domain": 0,
+                    "bus": int(bus_num),
+                    "dev": dev_num,
+                    "func": func_num,
+                    "bus_hex": f"0x{int(bus_num):02x}",
+                })
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(hdev)
+    except Exception:
+        return []
+    return results
+
+
+def _query_windows_pnp_gpus() -> list[dict[str, Any]]:
+    """Query present NVIDIA PCI GPUs directly from Windows pci.sys (fast SetupAPI first, PowerShell fallback)."""
+    results = _query_windows_pnp_gpus_setupapi()
+    if results:
+        return results
+    if not sys.platform.startswith("win"):
+        return results
     ps_cmd = (
-        "Get-PnpDevice -Class Display -PresentOnly | Where-Object { $_.InstanceId -match '^PCI\\\\VEN_10DE' } | "
+        "Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match '^PCI\\\\VEN_10DE&DEV_[0-9A-F]{4}&SUBSYS_[0-9A-F]{8}' -and ($_.Class -eq 'Display' -or $_.CompatibleID -match 'PCI\\\\CC_03') } | "
         "ForEach-Object { "
         "$bus = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_BusNumber' -ErrorAction SilentlyContinue).Data; "
         "$addr = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_Address' -ErrorAction SilentlyContinue).Data; "
@@ -832,6 +990,76 @@ def _query_windows_pnp_gpus() -> list[dict[str, Any]]:
     except Exception:
         pass
     return results
+
+
+def _reconcile_gpu_subsystem_from_os_pci(
+    gpu_domain: int,
+    gpu_bus: int,
+    gpu_dev: int,
+    gpu_func: int,
+    board_hex: str,
+    nvml_subsys_hex: str,
+    pnp_gpus: list[dict[str, Any]],
+    linux_pci_gpus: list[dict[str, Any]],
+) -> tuple[str, str, bool, list[str], str]:
+    """Cross-verify NVML/nvidia-smi subsystem ID against raw OS PCI config 0x2C (Windows pci.sys / Linux sysfs).
+
+    Hardware PCI config 0x2C takes precedence over NVML when BDF + board_id match and differ
+    (fixes Issue #18 dual-GPU NVML caching / cross-flashed VBIOS subsystem mismatch), while
+    retaining the NVML value as dual-pinned GU_BOARD_SUBSYSTEM_ALT.
+
+    Returns (effective_subsys_hex, alt_subsys_hex, mismatch, extra_sources, bound_driver).
+    """
+    board_low = board_hex.strip().lower()
+    nvml_low = nvml_subsys_hex.strip().lower()
+    effective_sub = nvml_low
+    alt_sub = nvml_low
+    mismatch = False
+    extra_sources: list[str] = []
+    bound_driver = "nvidia"
+
+    pnp_matches = [
+        pg for pg in pnp_gpus
+        if pg.get("bus") == gpu_bus
+        and pg.get("dev") == gpu_dev
+        and pg.get("func") == gpu_func
+        and str(pg.get("board_id_hex") or "").lower() == board_low
+    ]
+    if len(pnp_matches) == 1:
+        pg = pnp_matches[0]
+        hw_sub = str(pg.get("subsystem_id_hex") or "").strip().lower()
+        if hw_sub and hw_sub not in ("0x00000000", "0x0"):
+            if hw_sub == nvml_low:
+                extra_sources.append("Windows PCI.sys")
+            else:
+                effective_sub = hw_sub
+                alt_sub = nvml_low or hw_sub
+                mismatch = True
+                extra_sources.append(f"Windows PCI.sys (subsys {hw_sub} overrides NVML {nvml_low})")
+
+    for lg in linux_pci_gpus:
+        if (
+            lg.get("domain") == gpu_domain
+            and lg.get("bus") == gpu_bus
+            and lg.get("dev") == gpu_dev
+            and lg.get("func") == gpu_func
+            and str(lg.get("board_id_hex") or "").lower() == board_low
+        ):
+            bound_driver = lg.get("bound_driver", "nvidia")
+            hw_sub = str(lg.get("subsystem_id_hex") or "").strip().lower()
+            if lg.get("subsys_from_hw") and hw_sub and hw_sub not in ("0x00000000", "0x0"):
+                if hw_sub == effective_sub:
+                    extra_sources.append("Linux sysfs/PCI")
+                else:
+                    effective_sub = hw_sub
+                    alt_sub = nvml_low or hw_sub
+                    mismatch = True
+                    extra_sources.append(f"Linux sysfs/PCI (subsys {hw_sub} overrides NVML {nvml_low})")
+            else:
+                extra_sources.append("Linux sysfs/PCI")
+            break
+
+    return effective_sub, alt_sub, mismatch, extra_sources, bound_driver
 
 
 def _try_recover_windows_pnp_code12(pnp_gpus: list[dict[str, Any]]) -> bool:
@@ -1049,11 +1277,13 @@ def _query_linux_pci_gpus(
                 dev16 = int(dev_txt, 16) & 0xFFFF
                 sub_ven16 = 0x10DE
                 sub_dev16 = dev16
+                subsys_from_hw = False
                 if (dev_dir / "subsystem_vendor").exists() and (dev_dir / "subsystem_device").exists():
                     sv = int((dev_dir / "subsystem_vendor").read_text(encoding="ascii").strip(), 16) & 0xFFFF
                     sd = int((dev_dir / "subsystem_device").read_text(encoding="ascii").strip(), 16) & 0xFFFF
                     if sv or sd:
                         sub_ven16, sub_dev16 = sv, sd
+                        subsys_from_hw = True
                 drv_name = "unbound"
                 drv_link = dev_dir / "driver"
                 if drv_link.exists() or drv_link.is_symlink():
@@ -1074,6 +1304,7 @@ def _query_linux_pci_gpus(
                     "pci_bdf": bdf_norm,
                     "board_id_hex": f"0x{(dev16 << 16) | 0x10de:08x}",
                     "subsystem_id_hex": f"0x{(sub_dev16 << 16) | sub_ven16:08x}",
+                    "subsys_from_hw": subsys_from_hw,
                     "domain": dom,
                     "bus": bus,
                     "dev": dev,
@@ -1094,6 +1325,7 @@ def _query_linux_pci_gpus(
             "pci_bdf": bdf_norm,
             "board_id_hex": f"0x{(dev16 << 16) | 0x10de:08x}",
             "subsystem_id_hex": f"0x{(dev16 << 16) | 0x10de:08x}",
+            "subsys_from_hw": False,
             "domain": dom,
             "bus": bus,
             "dev": dev,
@@ -1320,29 +1552,18 @@ def detect_host_environment() -> dict[str, Any]:
                         if sm_ver:
                             sources.append(f"CUDA ({sm_ver})")
                         board_hex = f"0x{pci.pciDeviceId:08x}"
-                        subsys_hex = f"0x{pci.pciSubSystemId:08x}"
-                        for pg in pnp_gpus:
-                            if (
-                                pg["bus"] == pci.bus
-                                and pg["dev"] == pci.device
-                                and pg["func"] == func_num
-                                and pg["board_id_hex"] == board_hex
-                                and pg["subsystem_id_hex"] == subsys_hex
-                            ):
-                                sources.append("Windows PCI.sys")
-                                break
-                        bound_driver = "nvidia"
-                        for lg in linux_pci_gpus:
-                            if (
-                                lg["domain"] == pci.domain
-                                and lg["bus"] == pci.bus
-                                and lg["dev"] == pci.device
-                                and lg["func"] == func_num
-                                and lg["board_id_hex"] == board_hex
-                            ):
-                                sources.append("Linux sysfs/PCI")
-                                bound_driver = lg.get("bound_driver", "nvidia")
-                                break
+                        nvml_subsys_hex = f"0x{pci.pciSubSystemId:08x}"
+                        subsys_hex, subsys_alt_hex, subsys_mismatch, pci_sources, bound_driver = _reconcile_gpu_subsystem_from_os_pci(
+                            pci.domain,
+                            pci.bus,
+                            pci.device,
+                            func_num,
+                            board_hex,
+                            nvml_subsys_hex,
+                            pnp_gpus,
+                            linux_pci_gpus,
+                        )
+                        sources.extend(pci_sources)
 
                         gpu_name = _enrich_generic_gpu_name(gpu_name, dev16)
                         cls = classify_pci_device(dev16, gpu_name, sm_ver)
@@ -1354,6 +1575,9 @@ def detect_host_environment() -> dict[str, Any]:
                             "pci_bdf": bdf_str,
                             "board_id_hex": board_hex,
                             "subsystem_id_hex": subsys_hex,
+                            "subsystem_alt_hex": subsys_alt_hex,
+                            "nvml_subsystem_id_hex": nvml_subsys_hex,
+                            "subsystem_mismatch": subsys_mismatch,
                             "segment_hex": f"0x{pci.domain:x}",
                             "bus_hex": f"0x{pci.bus:02x}",
                             "device_hex": f"0x{pci.device:x}",
@@ -1389,41 +1613,58 @@ def detect_host_environment() -> dict[str, Any]:
                 except Exception:
                     pass
 
-    # If NVML returned 0 GPUs because Windows PnP halted the card with Code 12 after CSM handoff,
+    # If any GPU is halted by Windows PnP with Code 12 after CSM handoff and missing from NVML,
     # attempt in-OS PnP self-recovery (csm-compat.en.md §3.2: disable/enable clears Code 12 without losing unlock)
-    if not info["gpus"] and any(g.get("pnp_problem_code") == 12 for g in pnp_gpus):
+    nvml_bdfs = {g["pci_bdf"].lower() for g in info["gpus"] if g.get("pci_bdf")}
+    code12_missing = [
+        g for g in pnp_gpus
+        if g.get("pnp_problem_code") == 12
+        and f"{g.get('domain', 0):04x}:{g['bus']:02x}:{g['dev']:02x}.{g['func']}" not in nvml_bdfs
+    ]
+    if code12_missing:
         info["code12_detected"] = True
-        if _try_recover_windows_pnp_code12(pnp_gpus):
+        if _try_recover_windows_pnp_code12(code12_missing):
             pnp_gpus = _query_windows_pnp_gpus()
             cuda_by_loc = _query_cuda_sm_info()
             if not any(g.get("pnp_problem_code") == 12 for g in pnp_gpus):
                 info["code12_auto_recovered"] = True
 
-    # Fallback 1: If ctypes NVML failed to load (or GPU just recovered from Code 12), try nvidia-smi CLI
-    if not info["gpus"]:
+    # Fallback 1: If ctypes NVML failed to load (or a GPU just recovered from Code 12), try nvidia-smi CLI
+    if not info["gpus"] or info.get("code12_auto_recovered"):
         smi_drv, smi_gpus = _query_nvidia_smi_gpus()
         if smi_drv != "N/A":
             info["driver_version"] = smi_drv
+        seen_bdfs = {g["pci_bdf"].lower() for g in info["gpus"] if g.get("pci_bdf")}
         for sg in smi_gpus:
+            if sg["pci_bdf"].lower() in seen_bdfs:
+                continue
             c_info = cuda_by_loc.get((sg["domain"], sg["bus"], sg["dev"]), {})
             sm_ver = c_info.get("sm_version", "")
             cls = classify_pci_device(sg["dev16"], sg["gpu_name"], sm_ver)
             sources = ["nvidia-smi CLI"]
             if sm_ver:
                 sources.append(f"CUDA ({sm_ver})")
-            bound_drv = "nvidia"
-            for lg in linux_pci_gpus:
-                if lg["pci_bdf"] == sg["pci_bdf"] and lg["board_id_hex"] == sg["board_id_hex"]:
-                    sources.append("Linux sysfs/PCI")
-                    bound_drv = lg.get("bound_driver", "nvidia")
-                    break
+            subsys_hex, subsys_alt_hex, subsys_mismatch, pci_sources, bound_drv = _reconcile_gpu_subsystem_from_os_pci(
+                sg["domain"],
+                sg["bus"],
+                sg["dev"],
+                sg["func"],
+                sg["board_id_hex"],
+                sg["subsystem_id_hex"],
+                pnp_gpus,
+                linux_pci_gpus,
+            )
+            sources.extend(pci_sources)
             info["gpus"].append({
-                "index": sg["index"],
+                "index": len(info["gpus"]),
                 "gpu_name": sg["gpu_name"],
                 "gpu_uuid": sg["gpu_uuid"],
                 "pci_bdf": sg["pci_bdf"],
                 "board_id_hex": sg["board_id_hex"],
-                "subsystem_id_hex": sg["subsystem_id_hex"],
+                "subsystem_id_hex": subsys_hex,
+                "subsystem_alt_hex": subsys_alt_hex,
+                "nvml_subsystem_id_hex": sg["subsystem_id_hex"],
+                "subsystem_mismatch": subsys_mismatch,
                 "segment_hex": f"0x{sg['domain']:x}",
                 "bus_hex": f"0x{sg['bus']:02x}",
                 "device_hex": f"0x{sg['dev']:x}",
@@ -1445,104 +1686,119 @@ def detect_host_environment() -> dict[str, Any]:
                 "linux_boot_option": get_linux_boot_option_for_gpu(sg),
                 "verification_sources": sources,
             })
+            seen_bdfs.add(sg["pci_bdf"].lower())
 
-    # If NVML was unavailable, populate limited PnP / Linux sysfs fallback entries so hardware visibility is preserved
-    if not info["gpus"] and pnp_gpus:
-        for idx, pg in enumerate(pnp_gpus):
-            c_info = cuda_by_loc.get((pg.get("domain", 0), pg["bus"], pg["dev"]), {})
-            sm_ver = c_info.get("sm_version", "")
-            cls = classify_pci_device(pg["dev16"], pg["gpu_name"], sm_ver)
-            prob_code = int(pg.get("pnp_problem_code") or 0)
-            sources = [f"Windows PCI.sys (PnP fallback, Code={prob_code} — VRAM/UUID require NVML)"]
-            if prob_code == 12:
-                info["code12_detected"] = True
-            if sm_ver:
-                sources.append(f"CUDA ({sm_ver})")
-            bdf_str = f"{pg.get('domain', 0):04x}:{pg['bus']:02x}:{pg['dev']:02x}.{pg['func']}"
-            info["gpus"].append({
-                "index": idx,
-                "gpu_name": pg["gpu_name"],
-                "gpu_uuid": "",
+    # Merge any present Windows PnP / Linux sysfs GPUs absent from NVML (handles both no-NVML hosts
+    # and multi-GPU rigs where a secondary GPU is Code-12 stopped or vfio-pci/unbound)
+    seen_bdfs = {g["pci_bdf"].lower() for g in info["gpus"] if g.get("pci_bdf")}
+    for pg in pnp_gpus:
+        bdf_str = f"{pg.get('domain', 0):04x}:{pg['bus']:02x}:{pg['dev']:02x}.{pg['func']}"
+        if bdf_str.lower() in seen_bdfs:
+            continue
+        c_info = cuda_by_loc.get((pg.get("domain", 0), pg["bus"], pg["dev"]), {})
+        sm_ver = c_info.get("sm_version", "")
+        cls = classify_pci_device(pg["dev16"], pg["gpu_name"], sm_ver)
+        prob_code = int(pg.get("pnp_problem_code") or 0)
+        sources = [f"Windows PCI.sys (PnP fallback, Code={prob_code} — VRAM/UUID require NVML)"]
+        if prob_code == 12:
+            info["code12_detected"] = True
+        if sm_ver:
+            sources.append(f"CUDA ({sm_ver})")
+        info["gpus"].append({
+            "index": len(info["gpus"]),
+            "gpu_name": pg["gpu_name"],
+            "gpu_uuid": "",
+            "pci_bdf": bdf_str,
+            "board_id_hex": pg["board_id_hex"],
+            "subsystem_id_hex": pg["subsystem_id_hex"],
+            "subsystem_alt_hex": pg["subsystem_id_hex"],
+            "nvml_subsystem_id_hex": "",
+            "subsystem_mismatch": False,
+            "segment_hex": f"0x{pg.get('domain', 0):x}",
+            "bus_hex": pg["bus_hex"],
+            "device_hex": f"0x{pg['dev']:x}",
+            "function_hex": f"0x{pg['func']:x}",
+            "die_name": cls["die_name"],
+            "chip_id_hex": f"0x{cls['chip_id']:08x}" if cls["chip_id"] else "",
+            "is_ada": cls["is_ada"],
+            "is_mobile": cls.get("is_mobile", False),
+            "support_tier": cls["support_tier"],
+            "supported": cls["supported"],
+            "vram_mib": NOMINAL_VRAM_MIB.get(pg["dev16"], 0),
+            "vram_min_hex": f"0x{max(1024, (NOMINAL_VRAM_MIB.get(pg['dev16'], 0) - 1024) & ~0xF):x}" if NOMINAL_VRAM_MIB.get(pg["dev16"], 0) else "",
+            "vram_max_hex": f"0x{((NOMINAL_VRAM_MIB.get(pg['dev16'], 0) + 1024 + 0xF) & ~0xF):x}" if NOMINAL_VRAM_MIB.get(pg["dev16"], 0) else "",
+            "vbios_version": "N/A",
+            "power_default_w": 0.0,
+            "power_min_w": 0.0,
+            "power_max_w": 0.0,
+            "bound_driver": "nvlddmkm",
+            "linux_boot_option": get_linux_boot_option_for_gpu({
                 "pci_bdf": bdf_str,
                 "board_id_hex": pg["board_id_hex"],
-                "subsystem_id_hex": pg["subsystem_id_hex"],
-                "segment_hex": f"0x{pg.get('domain', 0):x}",
-                "bus_hex": pg["bus_hex"],
-                "device_hex": f"0x{pg['dev']:x}",
-                "function_hex": f"0x{pg['func']:x}",
-                "die_name": cls["die_name"],
-                "chip_id_hex": f"0x{cls['chip_id']:08x}" if cls["chip_id"] else "",
-                "is_ada": cls["is_ada"],
-                "is_mobile": cls.get("is_mobile", False),
-                "support_tier": cls["support_tier"],
-                "supported": cls["supported"],
-                "vram_mib": NOMINAL_VRAM_MIB.get(pg["dev16"], 0),
-                "vram_min_hex": f"0x{max(1024, (NOMINAL_VRAM_MIB.get(pg['dev16'], 0) - 1024) & ~0xF):x}" if NOMINAL_VRAM_MIB.get(pg["dev16"], 0) else "",
-                "vram_max_hex": f"0x{((NOMINAL_VRAM_MIB.get(pg['dev16'], 0) + 1024 + 0xF) & ~0xF):x}" if NOMINAL_VRAM_MIB.get(pg["dev16"], 0) else "",
-                "vbios_version": "N/A",
-                "power_default_w": 0.0,
-                "power_min_w": 0.0,
-                "power_max_w": 0.0,
-                "bound_driver": "nvlddmkm",
-                "linux_boot_option": get_linux_boot_option_for_gpu({
-                    "pci_bdf": bdf_str,
-                    "board_id_hex": pg["board_id_hex"],
-                    "gpu_name": pg["gpu_name"],
-                }),
-                "verification_sources": sources,
-            })
+                "gpu_name": pg["gpu_name"],
+            }),
+            "verification_sources": sources,
+        })
+        seen_bdfs.add(bdf_str.lower())
 
-    if not info["gpus"] and linux_pci_gpus:
-        for idx, lg in enumerate(linux_pci_gpus):
-            c_info = cuda_by_loc.get((lg["domain"], lg["bus"], lg["dev"]), {})
-            sm_ver = c_info.get("sm_version", "")
-            cls = classify_pci_device(lg["dev16"], lg["gpu_name"], sm_ver)
-            sources = ["Linux sysfs/PCI (lspci + /sys/bus/pci/devices)"]
-            if sm_ver:
-                sources.append(f"CUDA ({sm_ver})")
-            nom_vram = NOMINAL_VRAM_MIB.get(lg["dev16"], 0)
-            low = max(1024, (nom_vram - 1024) & ~0xF) if nom_vram else 0
-            high = ((nom_vram + 1024 + 0xF) & ~0xF) if nom_vram else 0
-            info["gpus"].append({
-                "index": idx,
-                "gpu_name": lg["gpu_name"],
-                "gpu_uuid": "",
-                "pci_bdf": lg["pci_bdf"],
-                "board_id_hex": lg["board_id_hex"],
-                "subsystem_id_hex": lg["subsystem_id_hex"],
-                "segment_hex": f"0x{lg['domain']:x}",
-                "bus_hex": lg["bus_hex"],
-                "device_hex": f"0x{lg['dev']:x}",
-                "function_hex": f"0x{lg['func']:x}",
-                "die_name": cls["die_name"],
-                "chip_id_hex": f"0x{cls['chip_id']:08x}" if cls["chip_id"] else "",
-                "is_ada": cls["is_ada"],
-                "is_mobile": cls.get("is_mobile", False),
-                "support_tier": cls["support_tier"],
-                "supported": cls["supported"],
-                "vram_mib": nom_vram,
-                "vram_min_hex": f"0x{low:x}" if low else "",
-                "vram_max_hex": f"0x{high:x}" if high else "",
-                "vbios_version": "N/A (driver unbound)",
-                "power_default_w": 0.0,
-                "power_min_w": 0.0,
-                "power_max_w": 0.0,
-                "bound_driver": lg.get("bound_driver", "unbound"),
-                "linux_boot_option": get_linux_boot_option_for_gpu(lg),
-                "verification_sources": sources,
-            })
+    for lg in linux_pci_gpus:
+        if lg["pci_bdf"].lower() in seen_bdfs:
+            continue
+        c_info = cuda_by_loc.get((lg["domain"], lg["bus"], lg["dev"]), {})
+        sm_ver = c_info.get("sm_version", "")
+        cls = classify_pci_device(lg["dev16"], lg["gpu_name"], sm_ver)
+        sources = ["Linux sysfs/PCI (lspci + /sys/bus/pci/devices)"]
+        if sm_ver:
+            sources.append(f"CUDA ({sm_ver})")
+        nom_vram = NOMINAL_VRAM_MIB.get(lg["dev16"], 0)
+        low = max(1024, (nom_vram - 1024) & ~0xF) if nom_vram else 0
+        high = ((nom_vram + 1024 + 0xF) & ~0xF) if nom_vram else 0
+        info["gpus"].append({
+            "index": len(info["gpus"]),
+            "gpu_name": lg["gpu_name"],
+            "gpu_uuid": "",
+            "pci_bdf": lg["pci_bdf"],
+            "board_id_hex": lg["board_id_hex"],
+            "subsystem_id_hex": lg["subsystem_id_hex"],
+            "subsystem_alt_hex": lg["subsystem_id_hex"],
+            "nvml_subsystem_id_hex": "",
+            "subsystem_mismatch": False,
+            "segment_hex": f"0x{lg['domain']:x}",
+            "bus_hex": lg["bus_hex"],
+            "device_hex": f"0x{lg['dev']:x}",
+            "function_hex": f"0x{lg['func']:x}",
+            "die_name": cls["die_name"],
+            "chip_id_hex": f"0x{cls['chip_id']:08x}" if cls["chip_id"] else "",
+            "is_ada": cls["is_ada"],
+            "is_mobile": cls.get("is_mobile", False),
+            "support_tier": cls["support_tier"],
+            "supported": cls["supported"],
+            "vram_mib": nom_vram,
+            "vram_min_hex": f"0x{low:x}" if low else "",
+            "vram_max_hex": f"0x{high:x}" if high else "",
+            "vbios_version": "N/A (driver unbound)",
+            "power_default_w": 0.0,
+            "power_min_w": 0.0,
+            "power_max_w": 0.0,
+            "bound_driver": lg.get("bound_driver", "unbound"),
+            "linux_boot_option": get_linux_boot_option_for_gpu(lg),
+            "verification_sources": sources,
+        })
+        seen_bdfs.add(lg["pci_bdf"].lower())
 
     if info["gpus"]:
         chosen = next((g for g in info["gpus"] if g["supported"]), info["gpus"][0])
         info["gpu_detected"] = bool(chosen["board_id_hex"] and chosen["subsystem_id_hex"])
         for k in (
             "gpu_name", "gpu_uuid", "pci_bdf", "board_id_hex", "subsystem_id_hex",
+            "subsystem_alt_hex", "nvml_subsystem_id_hex", "subsystem_mismatch",
             "segment_hex", "bus_hex", "device_hex", "function_hex", "die_name",
             "chip_id_hex", "is_ada", "is_mobile", "support_tier", "vram_mib", "vram_min_hex",
             "vram_max_hex", "vbios_version", "power_default_w", "power_min_w",
             "power_max_w", "bound_driver", "linux_boot_option", "verification_sources",
         ):
-            info[k] = chosen[k]
+            if k in chosen:
+                info[k] = chosen[k]
 
     if sys.platform.startswith("win"):
         esps = _detect_windows_esp_win32()
@@ -1641,12 +1897,20 @@ def run_live_cli_verification(log_fn: Callable[[str], None] = print) -> dict[str
         raw_smi = (res.stdout or res.stderr).strip()
         log_fn(raw_smi if raw_smi else "(empty output)")
         if res.returncode == 0 and res.stdout.strip():
+            pnp_gpus_cli = _query_windows_pnp_gpus()
+            linux_pci_cli = _query_linux_pci_gpus()
             for line in res.stdout.strip().splitlines():
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 10:
                     idx_s, name_s, uuid_s, bdf_s, dev_hex, sub_hex, vram_s, vbios_s, pdef_s, pmax_s = parts[:10]
-                    dev32 = int(dev_hex, 16) if dev_hex.lower().startswith("0x") else int(dev_hex, 16)
+                    dev32 = int(dev_hex, 16)
                     dev16 = (dev32 >> 16) & 0xFFFF
+                    board_hex = f"0x{dev32:08x}"
+                    nvml_sub_low = sub_hex.lower() if sub_hex.lower().startswith("0x") else f"0x{sub_hex.lower()}"
+                    _, dom_i, bus_i, dev_i, func_i = _normalize_pci_bdf(bdf_s)
+                    eff_sub, alt_sub, sub_mis, _extra, _drv = _reconcile_gpu_subsystem_from_os_pci(
+                        dom_i, bus_i, dev_i, func_i, board_hex, nvml_sub_low, pnp_gpus_cli, linux_pci_cli
+                    )
                     name_s = _enrich_generic_gpu_name(name_s, dev16)
                     cls = classify_pci_device(dev16, name_s)
                     vram_mib = int(float(vram_s))
@@ -1657,8 +1921,10 @@ def run_live_cli_verification(log_fn: Callable[[str], None] = print) -> dict[str
                         "name": name_s,
                         "uuid": uuid_s,
                         "pci_bdf": bdf_s,
-                        "GU_BOARD_ID": f"0x{dev32:08x}U",
-                        "GU_BOARD_SUBSYSTEM": f"{sub_hex.lower()}U" if sub_hex.lower().startswith("0x") else f"0x{sub_hex.lower()}U",
+                        "GU_BOARD_ID": f"{board_hex}U",
+                        "GU_BOARD_SUBSYSTEM": f"{eff_sub}U",
+                        "GU_BOARD_SUBSYSTEM_ALT": f"{alt_sub}U",
+                        "subsystem_mismatch": sub_mis,
                         "die": cls["die_name"],
                         "GU_BOARD_CHIP": f"0x{cls['chip_id']:08x}U" if cls["chip_id"] else "UNSUPPORTED",
                         "vram_mib": vram_mib,
@@ -1669,9 +1935,10 @@ def run_live_cli_verification(log_fn: Callable[[str], None] = print) -> dict[str
                         "power_max_w": pmax_s,
                     }
                     parsed_gpus.append(parsed_row)
+                    sub_note = f" (PCI.sys hardware 0x2C overrides nvidia-smi {nvml_sub_low})" if sub_mis else ""
                     log_fn(
                         f"  -> [GPU #{idx_s}] {name_s} | UUID={uuid_s}\n"
-                        f"     BDF={bdf_s} | GU_BOARD_ID={parsed_row['GU_BOARD_ID']} | GU_BOARD_SUBSYSTEM={parsed_row['GU_BOARD_SUBSYSTEM']}\n"
+                        f"     BDF={bdf_s} | GU_BOARD_ID={parsed_row['GU_BOARD_ID']} | GU_BOARD_SUBSYSTEM={parsed_row['GU_BOARD_SUBSYSTEM']}{sub_note}\n"
                         f"     Die={parsed_row['die']} | GU_BOARD_CHIP={parsed_row['GU_BOARD_CHIP']} | "
                         f"VRAM={vram_mib} MiB [{parsed_row['GU_VRAM_MIN_MIB']}..{parsed_row['GU_VRAM_MAX_MIB']}] | "
                         f"VBIOS={vbios_s} | Power={pdef_s}W / Max {pmax_s}W"
@@ -1808,8 +2075,53 @@ def _extract_c_string(buf: bytes, offset: int) -> str:
     return raw.decode("ascii", errors="ignore").strip()
 
 
+_INVALID_HANDLE_VALUES: tuple[Any, ...] = (
+    None,
+    0,
+    -1,
+    0xFFFFFFFF,
+    0xFFFFFFFFFFFFFFFF,
+    ctypes.c_void_p(-1).value,
+)
+
+
+def _configure_kernel32_win32(kernel32: Any) -> Any:
+    """Set explicit 64-bit-safe argtypes/restype on real Win32 kernel32 functions so HANDLE / PVOID
+    values (especially FindFirstVolumeW heap pointers >4 GiB and CreateFileW handles) are never
+    truncated to 32-bit c_int on win-amd64, while remaining transparent to unit-test mocks."""
+    cfunc_base = getattr(ctypes, "_CFuncPtr", None)
+    if cfunc_base is None:
+        return kernel32
+    specs: tuple[tuple[str, list[Any], Any], ...] = (
+        ("CreateFileW", [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p], ctypes.c_void_p),
+        ("DeviceIoControl", [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p], ctypes.c_int),
+        ("CloseHandle", [ctypes.c_void_p], ctypes.c_int),
+        ("FindFirstVolumeW", [ctypes.c_wchar_p, ctypes.c_uint32], ctypes.c_void_p),
+        ("FindNextVolumeW", [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32], ctypes.c_int),
+        ("FindVolumeClose", [ctypes.c_void_p], ctypes.c_int),
+        ("SetErrorMode", [ctypes.c_uint32], ctypes.c_uint32),
+        ("GetLogicalDrives", [], ctypes.c_uint32),
+        ("GetDriveTypeW", [ctypes.c_wchar_p], ctypes.c_uint32),
+        ("GetVolumeNameForVolumeMountPointW", [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32], ctypes.c_int),
+        ("GetVolumeInformationW", [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32], ctypes.c_int),
+        ("GetDiskFreeSpaceExW", [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+        ("WaitForSingleObject", [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32),
+        ("GetExitCodeProcess", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)], ctypes.c_int),
+    )
+    for fname, argtypes, restype in specs:
+        try:
+            fn = getattr(kernel32, fname, None)
+            if fn is not None and isinstance(fn, cfunc_base):
+                fn.argtypes = argtypes
+                fn.restype = restype
+        except Exception:
+            pass
+    return kernel32
+
+
 def _query_win32_device_storage_info(device_path: str, kernel32: Any) -> dict[str, Any]:
     """Query STORAGE_DEVICE_NUMBER and STORAGE_DEVICE_DESCRIPTOR via DeviceIoControl with dwDesiredAccess=0 (no Admin needed)."""
+    _configure_kernel32_win32(kernel32)
     info: dict[str, Any] = {
         "disk_number": -1,
         "partition_number": -1,
@@ -1831,7 +2143,7 @@ def _query_win32_device_storage_info(device_path: str, kernel32: Any) -> dict[st
         0,
         None,
     )
-    if handle in (-1, 0, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+    if handle in _INVALID_HANDLE_VALUES:
         return info
     try:
         num_buf = ctypes.create_string_buffer(16)
@@ -1901,6 +2213,7 @@ def _packed_bytes_to_guid_str(raw16: bytes) -> str:
 def _query_win32_volume_esp_info(vol_device_path: str, kernel32: Any, boot_disk_num: int) -> dict[str, Any] | None:
     """Query IOCTL_DISK_GET_PARTITION_INFO_EX (0x00070048, FILE_ANY_ACCESS) and IOCTL_STORAGE_GET_DEVICE_NUMBER
     on a volume handle (with dwDesiredAccess=0, no Admin rights needed) to check if it is a GPT EFI System Partition."""
+    _configure_kernel32_win32(kernel32)
     FILE_SHARE_RW = 0x00000001 | 0x00000002
     OPEN_EXISTING = 3
     IOCTL_DISK_GET_PARTITION_INFO_EX = 0x00070048
@@ -1915,7 +2228,7 @@ def _query_win32_volume_esp_info(vol_device_path: str, kernel32: Any, boot_disk_
         0,
         None,
     )
-    if handle in (-1, 0, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+    if handle in _INVALID_HANDLE_VALUES:
         return None
     try:
         pbuf = ctypes.create_string_buffer(256)
@@ -1977,6 +2290,73 @@ def _query_win32_volume_esp_info(vol_device_path: str, kernel32: Any, boot_disk_
             pass
 
 
+def _query_win32_volume_partition_info(vol_device_path: str, kernel32: Any) -> dict[str, Any]:
+    """Query GPT/MBR partition info (size, GUID, ESP type, disk/partition number, bus type)
+    on a volume handle using dwDesiredAccess=0 (works without Administrator rights)."""
+    _configure_kernel32_win32(kernel32)
+    storage = _query_win32_device_storage_info(vol_device_path, kernel32)
+    info: dict[str, Any] = {
+        "disk_number": int(storage.get("disk_number", -1)),
+        "partition_number": int(storage.get("partition_number", -1)),
+        "removable_media": bool(storage.get("removable_media", False)),
+        "bus_type": str(storage.get("bus_type") or ""),
+        "partition_style": -1,
+        "size_bytes": 0,
+        "is_esp": False,
+        "guid": "",
+        "gpt_type": "",
+    }
+    FILE_SHARE_RW = 0x00000001 | 0x00000002
+    OPEN_EXISTING = 3
+    IOCTL_DISK_GET_PARTITION_INFO_EX = 0x00070048
+
+    handle = kernel32.CreateFileW(
+        ctypes.c_wchar_p(vol_device_path),
+        0,
+        FILE_SHARE_RW,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if handle in _INVALID_HANDLE_VALUES:
+        return info
+    try:
+        pbuf = ctypes.create_string_buffer(256)
+        bytes_ret = ctypes.c_uint32(0)
+        ok_part = kernel32.DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_PARTITION_INFO_EX,
+            None,
+            0,
+            pbuf,
+            ctypes.sizeof(pbuf),
+            ctypes.byref(bytes_ret),
+            None,
+        )
+        if ok_part and bytes_ret.value >= 32:
+            raw = pbuf.raw[: bytes_ret.value]
+            part_style = int(struct.unpack_from("<I", raw, 0)[0])
+            info["partition_style"] = part_style
+            info["size_bytes"] = int(struct.unpack_from("<Q", raw, 16)[0])
+            part_num = int(struct.unpack_from("<I", raw, 24)[0])
+            if part_num > 0:
+                info["partition_number"] = part_num
+            if part_style == 1 and len(raw) >= 64:  # PARTITION_STYLE_GPT
+                part_type = raw[32:48]
+                info["gpt_type"] = _packed_bytes_to_guid_str(part_type)
+                info["is_esp"] = bool(part_type == _ESP_TYPE_GUID_LE)
+                info["guid"] = _packed_bytes_to_guid_str(raw[48:64])
+    except Exception:
+        pass
+    finally:
+        try:
+            kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    return info
+
+
 def _detect_windows_esp_win32() -> list[dict[str, Any]]:
     """Fast (<1ms), zero-PowerShell, zero-Admin Win32 IOCTL detection of GPT EFI System Partitions.
     Uses IOCTL_DISK_GET_DRIVE_LAYOUT_EX (0x00070050, FILE_ANY_ACCESS) on PhysicalDrive0..15,
@@ -1988,7 +2368,7 @@ def _detect_windows_esp_win32() -> list[dict[str, Any]]:
     if windll is None or not hasattr(windll, "kernel32"):
         return candidates
 
-    kernel32 = windll.kernel32
+    kernel32 = _configure_kernel32_win32(windll.kernel32)
     FILE_SHARE_RW = 0x00000001 | 0x00000002
     OPEN_EXISTING = 3
     IOCTL_DISK_GET_DRIVE_LAYOUT_EX = 0x00070050
@@ -2021,7 +2401,7 @@ def _detect_windows_esp_win32() -> list[dict[str, Any]]:
                 0,
                 None,
             )
-            if handle in (-1, 0, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+            if handle in _INVALID_HANDLE_VALUES:
                 continue
             try:
                 lbuf = ctypes.create_string_buffer(16384)
@@ -2074,7 +2454,7 @@ def _detect_windows_esp_win32() -> list[dict[str, Any]]:
         if not candidates:
             vbuf = ctypes.create_unicode_buffer(261)
             find_handle = kernel32.FindFirstVolumeW(vbuf, 260)
-            if find_handle not in (-1, 0, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+            if find_handle not in _INVALID_HANDLE_VALUES:
                 try:
                     while True:
                         vol_str = (vbuf.value or "").strip().rstrip("\\")
@@ -2130,7 +2510,7 @@ def _list_usb_drives_win32() -> tuple[list[dict[str, Any]], bool]:
     if windll is None or not hasattr(windll, "kernel32"):
         return drives, True
 
-    kernel32 = windll.kernel32
+    kernel32 = _configure_kernel32_win32(windll.kernel32)
     try:
         old_err_mode = kernel32.SetErrorMode(0x0001 | 0x8000)
     except Exception:
@@ -2392,7 +2772,7 @@ def _verify_single_usb_drive_root(usb_root: Path) -> dict[str, Any] | None:
     windll = getattr(ctypes, "windll", None)
     if windll is None or not hasattr(windll, "kernel32"):
         return None
-    kernel32 = windll.kernel32
+    kernel32 = _configure_kernel32_win32(windll.kernel32)
     try:
         old_err_mode = kernel32.SetErrorMode(0x0001 | 0x8000)
     except Exception:
@@ -2506,7 +2886,7 @@ def _ensure_safe_directory_tree(base: Path) -> None:
         curr = curr.parent
 
     if base.exists():
-        for sub in ("EFI", "EFI/Boot", "GPU-UNLOCK", "GPU-UNLOCK/ASSETS"):
+        for sub in ("EFI", "EFI/Boot", "EFI/GPU-UNLOCK", "GPU-UNLOCK", "GPU-UNLOCK/ASSETS"):
             candidate = base / sub
             if _is_reparse_or_symlink(candidate):
                 raise ValueError(f"Security violation: {candidate} is a symlink/reparse point")
@@ -3211,14 +3591,24 @@ def build_and_stage_usb(
     target_mode: str = "usb",
     chain_next: int = 0,
     stage_num: int = 1,
+    efi_dest_rel: str | None = None,
 ) -> Path:
     """Validate profile, compile BOOTX64.EFI in an isolated build dir, and stage onto USB or export folder.
 
-    Multi-GPU chain: stage_num=1 is EFI/Boot/BOOTX64.EFI; stage_num=k>=2 is GPU-UNLOCK/STAGE<k>.EFI.
+    Multi-GPU chain: stage_num=1 is EFI/Boot/BOOTX64.EFI (or efi_dest_rel when set, e.g.
+    EFI/GPU-UNLOCK/unlockx64.efi for internal disk mode); stage_num=k>=2 is GPU-UNLOCK/STAGE<k>.EFI.
     chain_next=k makes this build start STAGE<k>.EFI instead of Windows (0 = start Windows).
     """
     if target_mode not in ("usb", "export"):
         raise ValueError(f"Invalid target_mode: {target_mode!r} (must be 'usb' or 'export')")
+
+    custom_efi_parts: tuple[str, ...] | None = None
+    if efi_dest_rel is not None:
+        raw_rel = str(efi_dest_rel).strip().replace("\\", "/").lstrip("/")
+        parts = tuple(p for p in raw_rel.split("/") if p and p != ".")
+        if not parts or any(p == ".." or ":" in p for p in parts):
+            raise ValueError(f"Invalid efi_dest_rel path: {efi_dest_rel!r}")
+        custom_efi_parts = parts
 
     validated = validate_target_profile(config)
 
@@ -3320,18 +3710,14 @@ def build_and_stage_usb(
                                 if extracted_f is None:
                                     continue
                                 raw = extracted_f.read()
-                                if sha256_bytes(raw) != tsha and not is_turing:
+                                if sha256_bytes(raw) != tsha:
                                     raise ValueError(f"SHA-256 mismatch for {target_c}")
                                 (CACHE_DIR / target_c).write_bytes(raw)
                                 c_texts[target_c] = raw.decode("ascii")
                 break
 
         booter_bin = build_booter_bundle(c_texts[booter_c_name])
-        if is_turing and "BINDATA_LABEL_UCODE_IMAGE_DBG_data[]" in c_texts[boot_c_name]:
-            dbg_bin = _array_bytes(c_texts[boot_c_name], "UCODE_IMAGE_DBG")
-            boot_bin = dbg_bin[:0x6000] if len(dbg_bin) >= 0x6000 else dbg_bin
-        else:
-            boot_bin = _array_bytes(c_texts[boot_c_name], "UCODE_IMAGE_PROD")
+        boot_bin = _array_bytes(c_texts[boot_c_name], "UCODE_IMAGE_PROD")
         desc_bin = _array_bytes(c_texts[boot_c_name], "UCODE_DESC_PROD")
 
         gsp_fname = "gsp_tu10x.bin" if is_turing else "gsp_ga10x.bin"
@@ -3355,11 +3741,6 @@ def build_and_stage_usb(
                 gsp_fname, exp_gsp_sz, exp_gsp_sha, is_turing, log_fn, is_ada=is_ada
             )
             specs[gsp_fname] = (exp_gsp_sz, exp_gsp_sha)
-
-        if is_turing:
-            specs[f"booter_load_{chip_tag}.bin"] = (len(booter_bin), sha256_bytes(booter_bin))
-            specs[f"gsp_boot_{chip_tag}.bin"] = (len(boot_bin), sha256_bytes(boot_bin))
-            specs[f"gsp_boot_desc_{chip_tag}.bin"] = (len(desc_bin), sha256_bytes(desc_bin))
 
         tu_profile_defines = ""
         if is_turing:
@@ -3391,6 +3772,7 @@ def build_and_stage_usb(
 #define GU_APP_VERSION "{APP_VERSION}"
 #define GU_BOARD_ID 0x{validated['board_id']:08x}U
 #define GU_BOARD_SUBSYSTEM 0x{validated['subsys_id']:08x}U
+#define GU_BOARD_SUBSYSTEM_ALT 0x{validated['subsys_alt_id']:08x}U
 #define GU_BOARD_CHIP 0x{validated['chip_id']:08x}U
 #define GU_BOARD_SEGMENT 0x{validated['seg']:x}U
 #define GU_BOARD_BUS 0x{validated['bus']:02x}U
@@ -3437,6 +3819,7 @@ def build_and_stage_usb(
                 lld_bin,
                 "--enable-experiment",
                 *(["--chain-next", str(chain_next)] if chain_next else []),
+                *(["--chained-stage"] if stage_num >= 2 else []),
                 "--profile-dir",
                 str(prof_dir),
                 "--build-dir",
@@ -3459,9 +3842,17 @@ def build_and_stage_usb(
         efi_sha = sha256_bytes(efi_bytes)
 
         assets_dir = usb_root / "GPU-UNLOCK" / "ASSETS"
-        efi_boot_dir = usb_root / "EFI" / "Boot"
+        if custom_efi_parts is not None:
+            target_efi = usb_root.joinpath(*custom_efi_parts)
+            efi_rel_str = "/".join(custom_efi_parts)
+            is_default_bootx64 = efi_rel_str.lower() == "efi/boot/bootx64.efi"
+        else:
+            target_efi = usb_root / "EFI" / "Boot" / "BOOTX64.EFI"
+            efi_rel_str = "EFI/Boot/BOOTX64.EFI"
+            is_default_bootx64 = True
         assets_dir.mkdir(parents=True, exist_ok=True)
-        efi_boot_dir.mkdir(parents=True, exist_ok=True)
+        if stage_num == 1:
+            target_efi.parent.mkdir(parents=True, exist_ok=True)
         _ensure_safe_directory_tree(usb_root)
 
         for fname, blob in (
@@ -3508,16 +3899,16 @@ def build_and_stage_usb(
             except Exception:
                 pass
 
-        target_efi = efi_boot_dir / "BOOTX64.EFI"
+        if _is_reparse_or_symlink(target_efi.parent) or _is_reparse_or_symlink(target_efi):
+            raise ValueError(f"Security violation: {target_efi} is a symlink/reparse point")
+
         backup_name: str | None = None
-        if target_efi.exists():
-            if _is_reparse_or_symlink(target_efi):
-                raise ValueError(f"Security violation: {target_efi} is a symlink/reparse point")
+        if is_default_bootx64 and target_efi.exists():
             existing_bytes = target_efi.read_bytes()
             existing_sha = sha256_bytes(existing_bytes)
             if existing_sha != efi_sha and existing_sha not in known_own_shas:
                 backup_name = f"BOOTX64.BACKUP_{existing_sha[:16]}.EFI"
-                backup_path = efi_boot_dir / backup_name
+                backup_path = target_efi.parent / backup_name
                 need_write_backup = True
                 if backup_path.exists():
                     if _is_reparse_or_symlink(backup_path):
@@ -3534,12 +3925,14 @@ def build_and_stage_usb(
             "app_version": APP_VERSION,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "target_mode": target_mode,
+            "efi_rel_path": efi_rel_str,
             "profile": {
                 "gpu_name": validated["gpu_name"],
                 "die_name": validated["die_name"],
                 "support_tier": validated["support_tier"],
                 "board_id_hex": f"0x{validated['board_id']:08x}",
                 "subsystem_id_hex": f"0x{validated['subsys_id']:08x}",
+                "subsystem_alt_hex": f"0x{validated['subsys_alt_id']:08x}",
                 "bdf": f"{validated['seg']:04x}:{validated['bus']:02x}:{validated['dev']:02x}.{validated['func']}",
             },
             "bootx64_sha256": efi_sha,
@@ -3558,20 +3951,23 @@ def build_and_stage_usb_multi(
     usb_out: str | Path,
     log_fn: Callable[[str], None] = print,
     target_mode: str = "usb",
+    efi_dest_rel: str | None = None,
 ) -> Path:
-    """Stage an unlock chain for N GPUs: BOOTX64.EFI (card 1) -> STAGE2.EFI (card 2) -> ... -> Windows."""
+    """Stage an unlock chain for N GPUs: BOOTX64.EFI (or efi_dest_rel, card 1) -> STAGE2.EFI (card 2) -> ... -> Windows."""
     n = len(configs)
     if n == 1:
-        return build_and_stage_usb(configs[0], usb_out, log_fn=log_fn, target_mode=target_mode)
+        extra_kw: dict[str, Any] = {"efi_dest_rel": efi_dest_rel} if efi_dest_rel is not None else {}
+        return build_and_stage_usb(configs[0], usb_out, log_fn=log_fn, target_mode=target_mode, **extra_kw)
     if not 2 <= n <= 8:
         raise ValueError("Between 1 and 8 GPU profiles are supported")
     keys = [(c.get("segment_hex"), c.get("bus_hex"), c.get("device_hex"), c.get("function_hex")) for c in configs]
     if len(set(keys)) != n:
         raise ValueError("Two profiles point to the same PCI address")
-    # Build the tail of the chain first so a failure leaves no half-chained BOOTX64.EFI on the target.
+    # Build the tail of the chain first so a failure leaves no half-chained stage-1 EFI on the target.
     root: Path | None = None
     for idx in range(n - 1, -1, -1):
         log_fn(f"[MULTI] Building stage {idx + 1}/{n}: {configs[idx].get('gpu_name', '?')}")
+        extra_kw = {"efi_dest_rel": efi_dest_rel} if (efi_dest_rel is not None and idx == 0) else {}
         root = build_and_stage_usb(
             configs[idx],
             usb_out,
@@ -3579,8 +3975,33 @@ def build_and_stage_usb_multi(
             target_mode=target_mode,
             chain_next=(idx + 2 if idx < n - 1 else 0),
             stage_num=idx + 1,
+            **extra_kw,
         )
     assert root is not None
+    # Enrich INSTALL_JOURNAL.JSON with all chained stage profiles so read_latest_usb_report()
+    # validates RUNxx reports from any stage in the multi-GPU chain.
+    journal_path = root / "GPU-UNLOCK" / "INSTALL_JOURNAL.JSON"
+    if journal_path.is_file() and not _is_reparse_or_symlink(journal_path):
+        try:
+            jdata = json.loads(journal_path.read_text(encoding="utf-8"))
+            if isinstance(jdata, dict):
+                stage_profiles: list[dict[str, Any]] = []
+                for idx, cfg in enumerate(configs):
+                    v = validate_target_profile(cfg)
+                    stage_profiles.append({
+                        "stage": idx + 1,
+                        "gpu_name": v["gpu_name"],
+                        "die_name": v["die_name"],
+                        "board_id_hex": f"0x{v['board_id']:08x}",
+                        "subsystem_id_hex": f"0x{v['subsys_id']:08x}",
+                        "subsystem_alt_hex": f"0x{v['subsys_alt_id']:08x}",
+                        "bdf": f"{v['seg']:04x}:{v['bus']:02x}:{v['dev']:02x}.{v['func']}",
+                    })
+                jdata["profiles"] = stage_profiles
+                jbytes = json.dumps(jdata, indent=2, ensure_ascii=False).encode("utf-8")
+                _write_verified_file(journal_path, jbytes, sha256_bytes(jbytes))
+        except Exception:
+            pass
     return root
 
 
@@ -3674,29 +4095,44 @@ def read_latest_usb_report(usb_out: str | Path, expected_profile: dict[str, Any]
         elif s == "HANDOFF_STATE stage=handoff_prepared" or s.startswith("stage=before_StartImage"):
             handoff_prepared = True
 
-    # Cross-check report identity against INSTALL_JOURNAL.JSON and/or expected_profile
+    # Cross-check report identity against INSTALL_JOURNAL.JSON (all stages in multi-GPU chains) and/or expected_profile
     profile_matched = True
+    journal_profiles: list[dict[str, Any]] = []
     journal_path = usb_root / "GPU-UNLOCK" / "INSTALL_JOURNAL.JSON"
     if journal_path.exists() and not _is_reparse_or_symlink(journal_path):
         try:
             jdata = json.loads(journal_path.read_text(encoding="utf-8"))
-            jprof = jdata.get("profile") or {}
-            j_board = int(str(jprof.get("board_id_hex", "0")), 16)
-            j_subsys = int(str(jprof.get("subsystem_id_hex", "0")), 16)
-            if j_board and j_subsys:
-                if rep_board_id != j_board or rep_subsys_id != j_subsys:
+            if isinstance(jdata.get("profiles"), list) and jdata["profiles"]:
+                journal_profiles = [p for p in jdata["profiles"] if isinstance(p, dict)]
+            elif isinstance(jdata.get("profile"), dict):
+                journal_profiles = [jdata["profile"]]
+            if journal_profiles:
+                matched_any = False
+                for jp in journal_profiles:
+                    j_board = int(str(jp.get("board_id_hex", "0")), 16)
+                    j_subsys = int(str(jp.get("subsystem_id_hex", "0")), 16)
+                    j_alt = int(str(jp.get("subsystem_alt_hex", "0") or "0"), 16)
+                    if j_board and rep_board_id == j_board and (rep_subsys_id == j_subsys or (j_alt and rep_subsys_id == j_alt)):
+                        matched_any = True
+                        break
+                if not matched_any:
                     profile_matched = False
         except Exception:
             profile_matched = False
 
     if expected_profile and expected_profile.get("board_id_hex") and expected_profile.get("subsystem_id_hex"):
-        try:
-            e_board = int(str(expected_profile["board_id_hex"]).rstrip("uUlL"), 16)
-            e_subsys = int(str(expected_profile["subsystem_id_hex"]).rstrip("uUlL"), 16)
-            if rep_board_id != e_board or rep_subsys_id != e_subsys:
+        # For multi-GPU journals where latest RUNxx is Stage 2+, a valid match against journal["profiles"]
+        # suffices even if the UI dropdown currently shows Stage 1's card.
+        if not (len(journal_profiles) >= 2 and profile_matched):
+            try:
+                e_board = int(str(expected_profile["board_id_hex"]).rstrip("uUlL"), 16)
+                e_subsys = int(str(expected_profile["subsystem_id_hex"]).rstrip("uUlL"), 16)
+                e_alt_raw = str(expected_profile.get("subsystem_alt_hex") or "").strip().rstrip("uUlL")
+                e_alt = int(e_alt_raw, 16) if e_alt_raw else 0
+                if rep_board_id != e_board or (rep_subsys_id != e_subsys and not (e_alt and rep_subsys_id == e_alt)):
+                    profile_matched = False
+            except Exception:
                 profile_matched = False
-        except Exception:
-            profile_matched = False
 
     final_line = final_lines[-1] if final_lines else ""
     final_ok = bool(
@@ -4020,33 +4456,352 @@ def check_windows_boot_prerequisites() -> dict[str, Any]:
     return info
 
 
+def _extract_drive_letter_from_paths(paths: Any) -> str:
+    """Extract a normalized Windows drive letter (e.g. 'S:') from a string or AccessPaths list."""
+    if not paths:
+        return ""
+    items = [paths] if isinstance(paths, str) else (list(paths) if isinstance(paths, (list, tuple)) else [])
+    for raw in items:
+        s = str(raw or "").strip()
+        m = re.fullmatch(r"([A-Za-z]):?[\\/]*", s)
+        if m:
+            return f"{m.group(1).upper()}:"
+    return ""
+
+
+def _parse_mountvol_letter_map(mountvol_stdout: str) -> dict[str, str]:
+    """Parse read-only `mountvol` output into {normalized_volume_id_lower: 'S:'}."""
+    mapping: dict[str, str] = {}
+    current_vol = ""
+    for line in (mountvol_stdout or "").splitlines():
+        s = line.strip()
+        m_vol = re.search(r"(\\\\\?\\Volume\{[0-9a-fA-F\-]+\})", s)
+        if m_vol:
+            current_vol = m_vol.group(1).rstrip("\\").lower()
+            continue
+        if current_vol:
+            dl = _extract_drive_letter_from_paths(s)
+            if dl:
+                mapping.setdefault(current_vol, dl)
+    return mapping
+
+
+def _list_internal_boot_targets_win32() -> list[dict[str, Any]]:
+    """Fast Win32 discovery of mounted fixed volumes (including ESPs mounted via `mountvol S: /S`
+    whose transient drive letters are omitted by PowerShell `Get-Volume`)."""
+    items: list[dict[str, Any]] = []
+    windll = getattr(ctypes, "windll", None)
+    if windll is None or not hasattr(windll, "kernel32"):
+        return items
+
+    kernel32 = _configure_kernel32_win32(windll.kernel32)
+    sys_drive = (os.environ.get("SystemDrive", "C:").strip().rstrip("\\/:").upper() or "C") + ":"
+    try:
+        old_err_mode = kernel32.SetErrorMode(0x0001 | 0x8000)
+    except Exception:
+        old_err_mode = 0
+
+    try:
+        bitmask = int(kernel32.GetLogicalDrives())
+        for bit in range(26):
+            if not (bitmask & (1 << bit)):
+                continue
+            dl = chr(ord("A") + bit)
+            letter = f"{dl}:"
+            if letter in ("C:", sys_drive):
+                continue
+            root = f"{dl}:\\"
+            try:
+                dtype = int(kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)))
+            except Exception:
+                continue
+            if dtype != 3:  # DRIVE_FIXED
+                continue
+
+            part_info = _query_win32_volume_partition_info(f"\\\\.\\{dl}:", kernel32)
+            is_esp = bool(part_info.get("is_esp"))
+            bus_type = str(part_info.get("bus_type") or "")
+            removable_media = bool(part_info.get("removable_media", False))
+            disk_num = int(part_info.get("disk_number", -1))
+            if not bus_type and disk_num >= 0:
+                phys_info = _query_win32_device_storage_info(f"\\\\.\\PhysicalDrive{disk_num}", kernel32)
+                bus_type = str(phys_info.get("bus_type") or "")
+                removable_media = removable_media or bool(phys_info.get("removable_media", False))
+            if not is_esp and (removable_media or bus_type.upper() == "USB"):
+                continue
+
+            unique_id = ""
+            try:
+                vpath_buf = ctypes.create_unicode_buffer(261)
+                if kernel32.GetVolumeNameForVolumeMountPointW(ctypes.c_wchar_p(root), vpath_buf, 260):
+                    unique_id = (vpath_buf.value or "").strip().rstrip("\\")
+            except Exception:
+                pass
+
+            label = ""
+            fs_norm = ""
+            is_fat32 = False
+            has_fs_info = False
+            try:
+                vol_name = ctypes.create_unicode_buffer(261)
+                fs_name = ctypes.create_unicode_buffer(261)
+                if kernel32.GetVolumeInformationW(
+                    ctypes.c_wchar_p(root),
+                    vol_name,
+                    260,
+                    None,
+                    None,
+                    None,
+                    fs_name,
+                    260,
+                ):
+                    label = (vol_name.value or "").strip()
+                    fs_norm, is_fat32 = _normalize_filesystem(fs_name.value or "")
+                    has_fs_info = True
+            except Exception:
+                pass
+
+            size_mb = int(part_info.get("size_bytes", 0) // (1024 * 1024))
+            free_mb = -1
+            try:
+                free_avail = ctypes.c_uint64(0)
+                total_bytes = ctypes.c_uint64(0)
+                total_free = ctypes.c_uint64(0)
+                if kernel32.GetDiskFreeSpaceExW(
+                    ctypes.c_wchar_p(root),
+                    ctypes.byref(free_avail),
+                    ctypes.byref(total_bytes),
+                    ctypes.byref(total_free),
+                ):
+                    size_mb = int(total_bytes.value // (1024 * 1024))
+                    free_mb = int(free_avail.value // (1024 * 1024))
+            except Exception:
+                pass
+
+            # Keep confirmed FAT32 fixed volumes, plus partial ESP entries (e.g. non-admin
+            # mounted ESP whose filesystem metadata can be merged from PowerShell Get-Volume).
+            if has_fs_info and not is_fat32:
+                continue
+            if not has_fs_info and not is_esp:
+                continue
+
+            items.append({
+                "Letter": letter,
+                "Label": label,
+                "FileSystem": fs_norm,
+                "SizeMB": size_mb,
+                "FreeMB": free_mb,
+                "Guid": str(part_info.get("guid") or ""),
+                "UniqueId": unique_id,
+                "DiskNumber": int(part_info.get("disk_number", -1)),
+                "PartitionNumber": int(part_info.get("partition_number", -1)),
+                "GptType": str(part_info.get("gpt_type") or ""),
+                "IsEsp": is_esp,
+                "HasFsInfo": has_fs_info,
+            })
+    except Exception:
+        pass
+    finally:
+        try:
+            kernel32.SetErrorMode(old_err_mode)
+        except Exception:
+            pass
+
+    return items
+
+
+def _merge_internal_boot_targets(
+    ps_items: list[dict[str, Any]],
+    win32_items: list[dict[str, Any]],
+    esp_entries: list[dict[str, Any]],
+    mountvol_map: dict[str, str] | None = None,
+    system_drive: str = "C:",
+) -> list[dict[str, Any]]:
+    """Merge PowerShell Get-Volume/Get-Partition records with Win32 logical-drive & mountvol records,
+    resolving transient `mountvol S: /S` letters and enforcing FAT32 + free-space safety gates."""
+    blocked_letters = {"C:", (system_drive.strip().rstrip("\\/:").upper() or "C") + ":"}
+    esp_guids = {str(e.get("Guid") or "").strip().lower() for e in esp_entries if e.get("Guid")}
+    mv_map = {k.rstrip("\\").lower(): v.upper() for k, v in (mountvol_map or {}).items() if k and v}
+
+    win32_by_guid: dict[str, dict[str, Any]] = {}
+    win32_by_uid: dict[str, dict[str, Any]] = {}
+    win32_by_dp: dict[tuple[int, int], dict[str, Any]] = {}
+    win32_by_letter: dict[str, dict[str, Any]] = {}
+    for w in win32_items:
+        w_letter = _extract_drive_letter_from_paths(w.get("Letter"))
+        w_guid = str(w.get("Guid") or "").strip().lower()
+        w_uid = str(w.get("UniqueId") or "").strip().rstrip("\\").lower()
+        w_dn = int(w.get("DiskNumber", -1))
+        w_pn = int(w.get("PartitionNumber", -1))
+        if w_guid:
+            win32_by_guid.setdefault(w_guid, w)
+        if w_uid:
+            win32_by_uid.setdefault(w_uid, w)
+        if w_dn >= 0 and w_pn > 0:
+            win32_by_dp.setdefault((w_dn, w_pn), w)
+        if w_letter:
+            win32_by_letter.setdefault(w_letter, w)
+
+    merged_raw: list[dict[str, Any]] = []
+    consumed_letters: set[str] = set()
+    consumed_guids: set[str] = set()
+
+    for it in ps_items:
+        guid = str(it.get("Guid") or "").strip()
+        guid_low = guid.lower()
+        uid = str(it.get("UniqueId") or "").strip().rstrip("\\")
+        uid_low = uid.lower()
+        dn = int(it.get("DiskNumber", -1)) if it.get("DiskNumber") is not None else -1
+        pn = int(it.get("PartitionNumber", -1)) if it.get("PartitionNumber") is not None else -1
+
+        letter = (
+            _extract_drive_letter_from_paths(it.get("Letter"))
+            or _extract_drive_letter_from_paths(it.get("AccessPaths"))
+            or (mv_map.get(uid_low, "") if uid_low else "")
+        )
+        matched_w = (
+            (win32_by_guid.get(guid_low) if guid_low else None)
+            or (win32_by_uid.get(uid_low) if uid_low else None)
+            or (win32_by_dp.get((dn, pn)) if (dn >= 0 and pn > 0) else None)
+            or (win32_by_letter.get(letter) if letter else None)
+        )
+        if not letter and matched_w:
+            letter = _extract_drive_letter_from_paths(matched_w.get("Letter"))
+        if not letter:
+            continue
+
+        if matched_w:
+            if not guid and matched_w.get("Guid"):
+                guid = str(matched_w["Guid"]).strip()
+                guid_low = guid.lower()
+            if dn < 0 and int(matched_w.get("DiskNumber", -1)) >= 0:
+                dn = int(matched_w["DiskNumber"])
+            if pn <= 0 and int(matched_w.get("PartitionNumber", -1)) > 0:
+                pn = int(matched_w["PartitionNumber"])
+
+        fs_raw = str(it.get("FileSystem") or (matched_w.get("FileSystem") if matched_w else "") or "FAT32")
+        gpt_type = str(it.get("GptType") or (matched_w.get("GptType") if matched_w else "") or "")
+        is_esp = bool(
+            (matched_w and matched_w.get("IsEsp"))
+            or (guid_low in esp_guids)
+            or ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b" in gpt_type.lower())
+        )
+        size_mb = int(it.get("SizeMB") or (matched_w.get("SizeMB") if matched_w else 0) or 0)
+        free_mb = int(it.get("FreeMB") if it.get("FreeMB") is not None else (matched_w.get("FreeMB", -1) if matched_w else -1))
+        label = str(it.get("Label") or (matched_w.get("Label") if matched_w else "") or "").strip()
+
+        merged_raw.append({
+            "letter": letter,
+            "guid": guid,
+            "label": label,
+            "filesystem": fs_raw,
+            "size_mb": size_mb,
+            "free_mb": free_mb,
+            "disk_number": max(0, dn),
+            "partition_number": max(0, pn),
+            "is_esp": is_esp,
+        })
+        consumed_letters.add(letter)
+        if guid_low:
+            consumed_guids.add(guid_low)
+
+    for w in win32_items:
+        letter = _extract_drive_letter_from_paths(w.get("Letter"))
+        guid = str(w.get("Guid") or "").strip()
+        guid_low = guid.lower()
+        if not letter or letter in consumed_letters or (guid_low and guid_low in consumed_guids):
+            continue
+        if not w.get("HasFsInfo"):
+            continue
+        gpt_type = str(w.get("GptType") or "")
+        is_esp = bool(
+            w.get("IsEsp")
+            or (guid_low in esp_guids)
+            or ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b" in gpt_type.lower())
+        )
+        merged_raw.append({
+            "letter": letter,
+            "guid": guid,
+            "label": str(w.get("Label") or "").strip(),
+            "filesystem": str(w.get("FileSystem") or ""),
+            "size_mb": int(w.get("SizeMB") or 0),
+            "free_mb": int(w.get("FreeMB") if w.get("FreeMB") is not None else -1),
+            "disk_number": max(0, int(w.get("DiskNumber", 0))),
+            "partition_number": max(0, int(w.get("PartitionNumber", 0))),
+            "is_esp": is_esp,
+        })
+        consumed_letters.add(letter)
+        if guid_low:
+            consumed_guids.add(guid_low)
+
+    targets: list[dict[str, Any]] = []
+    seen_letters: set[str] = set()
+    for cand in merged_raw:
+        letter = cand["letter"].upper()
+        if letter in blocked_letters or letter in seen_letters:
+            continue
+        _, is_fat32 = _normalize_filesystem(cand["filesystem"])
+        if not is_fat32:
+            continue
+        size_mb = int(cand["size_mb"])
+        free_mb = int(cand["free_mb"])
+        is_esp = bool(cand["is_esp"])
+        if size_mb < 150:
+            continue
+        if is_esp and free_mb < 220:
+            continue
+        if not is_esp and free_mb < 95:
+            continue
+        seen_letters.add(letter)
+        mode_tag = "esp_single" if is_esp else "dedicated_fat32"
+        label = cand["label"] or ("Windows ESP" if is_esp else "FAT32")
+        targets.append({
+            "mode": mode_tag,
+            "letter": letter,
+            "guid": cand["guid"],
+            "label": label,
+            "size_mb": size_mb,
+            "free_mb": max(0, free_mb),
+            "disk_number": cand["disk_number"],
+            "partition_number": cand["partition_number"],
+            "display": f"{letter} [{label}] ({max(0, free_mb)} MB free / {size_mb} MB) - {'Large ESP' if is_esp else 'Dedicated FAT32 (Recommended)'}",
+        })
+
+    targets.sort(key=lambda t: (0 if t["mode"] == "dedicated_fat32" else 1, -t["free_mb"], t["letter"]))
+    return targets
+
+
 def list_internal_boot_targets() -> list[dict[str, Any]]:
-    """Discover safe internal FAT32 volumes (dedicated partitions or spacious ESPs) for USB-less unlock."""
+    """Discover safe internal FAT32 volumes (dedicated partitions or spacious ESPs, including
+    ESPs mounted via `mountvol S: /S`) for USB-less unlock."""
     if not sys.platform.startswith("win"):
         return []
-    targets: list[dict[str, Any]] = []
-    esp_guids = {e.get("Guid", "").lower(): e for e in _detect_windows_esp_win32() if e.get("Guid")}
+    esp_entries = _detect_windows_esp_win32()
+    win32_items = _list_internal_boot_targets_win32()
+    ps_items: list[dict[str, Any]] = []
+    mountvol_map: dict[str, str] = {}
 
-    # Query mounted fixed FAT32 volumes via PowerShell Get-Volume + Get-Partition
+    # Query fixed FAT32 volumes via PowerShell Get-Volume + Get-Partition (including AccessPaths & UniqueId)
     ps_script = (
         "$vols = Get-Volume | Where-Object { $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'FAT32' -and $_.Size -ge 150MB }; "
         "$out = @(); "
         "foreach ($v in $vols) { "
         "  $p = Get-Partition -Volume $v -ErrorAction SilentlyContinue | Select-Object -First 1; "
-        "  if ($null -ne $p) { "
-        "    $out += [PSCustomObject]@{ "
-        "      Letter = if ($v.DriveLetter) { ($v.DriveLetter + ':') } else { '' }; "
-        "      Label = [string]$v.FileSystemLabel; "
-        "      SizeMB = [int64]($v.Size / 1MB); "
-        "      FreeMB = [int64]($v.SizeRemaining / 1MB); "
-        "      Guid = [string]$p.Guid; "
-        "      DiskNumber = [int]$p.DiskNumber; "
-        "      PartitionNumber = [int]$p.PartitionNumber; "
-        "      GptType = [string]$p.GptType; "
-        "    } "
+        "  $out += [PSCustomObject]@{ "
+        "    Letter = if ($v.DriveLetter) { ($v.DriveLetter + ':') } else { '' }; "
+        "    AccessPaths = if ($null -ne $p -and $p.AccessPaths) { @($p.AccessPaths) } else { @() }; "
+        "    UniqueId = [string]$v.UniqueId; "
+        "    Label = [string]$v.FileSystemLabel; "
+        "    FileSystem = [string]$v.FileSystem; "
+        "    SizeMB = [int64]($v.Size / 1MB); "
+        "    FreeMB = [int64]($v.SizeRemaining / 1MB); "
+        "    Guid = if ($null -ne $p) { [string]$p.Guid } else { '' }; "
+        "    DiskNumber = if ($null -ne $p) { [int]$p.DiskNumber } else { -1 }; "
+        "    PartitionNumber = if ($null -ne $p) { [int]$p.PartitionNumber } else { -1 }; "
+        "    GptType = if ($null -ne $p) { [string]$p.GptType } else { '' }; "
         "  } "
         "}; "
-        "$out | ConvertTo-Json -Compress"
+        "$out | ConvertTo-Json -Compress -Depth 3"
     )
     try:
         res = subprocess.run(
@@ -4059,33 +4814,36 @@ def list_internal_boot_targets() -> list[dict[str, Any]]:
         raw = (res.stdout or "").strip()
         if raw:
             parsed = json.loads(raw)
-            items = parsed if isinstance(parsed, list) else [parsed]
-            for it in items:
-                guid = str(it.get("Guid") or "").strip()
-                gpt_type = str(it.get("GptType") or "").lower()
-                is_esp = (guid.lower() in esp_guids) or ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b" in gpt_type)
-                free_mb = int(it.get("FreeMB") or 0)
-                if is_esp and free_mb < 220:
-                    continue
-                letter = str(it.get("Letter") or "").strip()
-                if not letter:
-                    continue
-                mode_tag = "esp_single" if is_esp else "dedicated_fat32"
-                label = str(it.get("Label") or ("Windows ESP" if is_esp else "FAT32"))
-                targets.append({
-                    "mode": mode_tag,
-                    "letter": letter,
-                    "guid": guid,
-                    "label": label,
-                    "size_mb": int(it.get("SizeMB") or 0),
-                    "free_mb": free_mb,
-                    "disk_number": int(it.get("DiskNumber") or 0),
-                    "partition_number": int(it.get("PartitionNumber") or 0),
-                    "display": f"{letter} [{label}] ({free_mb} MB free / {int(it.get('SizeMB') or 0)} MB) - {'Large ESP' if is_esp else 'Dedicated FAT32 (Recommended)'}",
-                })
+            ps_items = parsed if isinstance(parsed, list) else [parsed]
     except Exception:
         pass
-    return targets
+
+    # If any PowerShell FAT32 volume has no DriveLetter, consult read-only `mountvol` output as an extra map
+    if any(not _extract_drive_letter_from_paths(it.get("Letter")) for it in ps_items):
+        try:
+            mountvol_exe = r"C:\Windows\System32\mountvol.exe"
+            if not Path(mountvol_exe).exists():
+                mountvol_exe = shutil.which("mountvol") or "mountvol"
+            res_mv = subprocess.run(
+                [mountvol_exe],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res_mv.returncode == 0 and res_mv.stdout:
+                mountvol_map = _parse_mountvol_letter_map(res_mv.stdout)
+        except Exception:
+            pass
+
+    sys_drive = (os.environ.get("SystemDrive", "C:").strip().rstrip("\\/:").upper() or "C") + ":"
+    return _merge_internal_boot_targets(
+        ps_items=ps_items,
+        win32_items=win32_items,
+        esp_entries=esp_entries,
+        mountvol_map=mountvol_map,
+        system_drive=sys_drive,
+    )
 
 
 def disable_windows_fast_startup() -> bool:
@@ -4136,8 +4894,9 @@ def install_internal_boot_unlock(
         raise RuntimeError("System is booted in Legacy BIOS/CSM mode; UEFI GPT boot is required.")
 
     target_letter = str(target_info.get("letter") or "").strip().rstrip("\\/")
-    if not target_letter or target_letter.upper() == "C:":
-        raise ValueError("Refusing to target C: directly; select a dedicated FAT32 partition or spacious ESP.")
+    sys_drive = (os.environ.get("SystemDrive", "C:").strip().rstrip("\\/:").upper() or "C") + ":"
+    if not target_letter or target_letter.upper() in ("C:", sys_drive):
+        raise ValueError("Refusing to target system drive directly; select a dedicated FAT32 partition or spacious ESP.")
 
     state_dir = _internal_boot_state_dir()
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -4160,20 +4919,31 @@ def install_internal_boot_unlock(
             c["payload_esp_guid"] = target_info["guid"]
         return c
 
+    internal_efi_rel = "EFI/GPU-UNLOCK/unlockx64.efi"
     if multi_configs and len(multi_configs) >= 2:
         prepared_multi = [_prep_internal_cfg(c) for c in multi_configs]
-        staged_root = build_and_stage_usb_multi(prepared_multi, f"{target_letter}\\", log_fn=log_fn, target_mode="export")
+        staged_root = build_and_stage_usb_multi(
+            prepared_multi,
+            f"{target_letter}\\",
+            log_fn=log_fn,
+            target_mode="export",
+            efi_dest_rel=internal_efi_rel,
+        )
     else:
         cfg = _prep_internal_cfg(config)
-        staged_root = build_and_stage_usb(cfg, f"{target_letter}\\", log_fn=log_fn, target_mode="export")
+        staged_root = build_and_stage_usb(
+            cfg,
+            f"{target_letter}\\",
+            log_fn=log_fn,
+            target_mode="export",
+            efi_dest_rel=internal_efi_rel,
+        )
 
-    # Copy staged BOOTX64.EFI also to \EFI\GPU-UNLOCK\unlockx64.efi so Windows stock \EFI\Boot\BOOTX64.EFI is untouched
-    src_efi = staged_root / "EFI" / "Boot" / "BOOTX64.EFI"
-    efi_bytes = src_efi.read_bytes()
-    efi_sha = sha256_bytes(efi_bytes)
+    # Verify staged \EFI\GPU-UNLOCK\unlockx64.efi directly (stock \EFI\Boot\BOOTX64.EFI is never modified)
     unlock_efi = staged_root / "EFI" / "GPU-UNLOCK" / "unlockx64.efi"
-    unlock_efi.parent.mkdir(parents=True, exist_ok=True)
-    _write_verified_file(unlock_efi, efi_bytes, efi_sha)
+    if not unlock_efi.is_file() or _is_reparse_or_symlink(unlock_efi):
+        raise RuntimeError(f"Expected staged internal loader missing: {unlock_efi}")
+    efi_sha = sha256_file(unlock_efi)
 
     # Clear any stale ATTEMPT.FLG before enabling
     attempt_file = staged_root / "GPU-UNLOCK" / "ATTEMPT.FLG"
@@ -4314,20 +5084,70 @@ def uninstall_internal_boot_unlock(log_fn: Callable[[str], None] = print) -> dic
     man = _load_internal_boot_manifest()
     if man and man.get("payload_root"):
         proot = Path(man["payload_root"])
-        for sub in (proot / "EFI" / "GPU-UNLOCK", proot / "GPU-UNLOCK"):
-            if sub.exists() and not _is_reparse_or_symlink(sub):
-                shutil.rmtree(sub, ignore_errors=True)
-                log_fn(f"[OK] Cleaned staged directory {sub}")
-        # Remove our own staged fallback EFI\Boot\BOOTX64.EFI only if its SHA-256 matches our manifest
-        own_sha = str(man.get("efi_sha256") or "").lower()
-        fallback_efi = proot / "EFI" / "Boot" / "BOOTX64.EFI"
-        if own_sha and fallback_efi.is_file() and not _is_reparse_or_symlink(fallback_efi):
-            try:
-                if sha256_file(fallback_efi).lower() == own_sha:
-                    fallback_efi.unlink()
-                    log_fn(f"[OK] Removed our staged fallback {fallback_efi}")
-            except Exception:
-                pass
+        efi_dir = proot / "EFI"
+        efi_boot_dir = efi_dir / "Boot"
+        if any(_is_reparse_or_symlink(p) for p in (proot, efi_dir, efi_boot_dir)):
+            log_fn(f"[WARN] Refusing to modify symlink/reparse path under {proot}")
+        else:
+            # Read INSTALL_JOURNAL.JSON BEFORE removing GPU-UNLOCK so legacy v1.3.4 installs that
+            # overwrote EFI\Boot\BOOTX64.EFI can cleanly restore their backed-up original bootloader.
+            journal_backup_name: str | None = None
+            journal_own_sha = ""
+            journal_path = proot / "GPU-UNLOCK" / "INSTALL_JOURNAL.JSON"
+            if journal_path.is_file() and not _is_reparse_or_symlink(journal_path):
+                try:
+                    jdata = json.loads(journal_path.read_text(encoding="utf-8"))
+                    if isinstance(jdata, dict):
+                        bname = jdata.get("foreign_bootloader_backup")
+                        if isinstance(bname, str) and bname.strip():
+                            journal_backup_name = bname.strip()
+                        jsha = jdata.get("bootx64_sha256")
+                        if isinstance(jsha, str):
+                            journal_own_sha = jsha.strip().lower()
+                except Exception:
+                    pass
+
+            own_shas = {s for s in (str(man.get("efi_sha256") or "").strip().lower(), journal_own_sha) if s}
+            fallback_efi = efi_boot_dir / "BOOTX64.EFI"
+            if own_shas and fallback_efi.is_file() and not _is_reparse_or_symlink(fallback_efi):
+                try:
+                    if sha256_file(fallback_efi).lower() in own_shas:
+                        restored = False
+                        backup_candidates: list[Path] = []
+                        if journal_backup_name and "/" not in journal_backup_name and "\\" not in journal_backup_name:
+                            cand = efi_boot_dir / journal_backup_name
+                            if cand.is_file() and not _is_reparse_or_symlink(cand):
+                                backup_candidates.append(cand)
+                        if not backup_candidates and efi_boot_dir.is_dir() and not _is_reparse_or_symlink(efi_boot_dir):
+                            globbed = [
+                                p for p in efi_boot_dir.glob("BOOTX64.BACKUP_*.EFI")
+                                if p.is_file() and not _is_reparse_or_symlink(p)
+                            ]
+                            if len(globbed) == 1:
+                                backup_candidates.append(globbed[0])
+
+                        for bpath in backup_candidates:
+                            m_b = re.fullmatch(r"BOOTX64\.BACKUP_([0-9a-fA-F]{16})\.EFI", bpath.name)
+                            if not m_b:
+                                continue
+                            b_bytes = bpath.read_bytes()
+                            b_sha = sha256_bytes(b_bytes).lower()
+                            if b_sha.startswith(m_b.group(1).lower()):
+                                _write_verified_file(fallback_efi, b_bytes, b_sha)
+                                bpath.unlink()
+                                restored = True
+                                log_fn(f"[OK] Restored original bootloader from {bpath.name} to {fallback_efi}")
+                                break
+                        if not restored:
+                            fallback_efi.unlink()
+                            log_fn(f"[OK] Removed our legacy staged fallback {fallback_efi}")
+                except Exception:
+                    pass
+
+            for sub in (efi_dir / "GPU-UNLOCK", proot / "GPU-UNLOCK"):
+                if sub.exists() and not _is_reparse_or_symlink(sub):
+                    shutil.rmtree(sub, ignore_errors=True)
+                    log_fn(f"[OK] Cleaned staged directory {sub}")
 
     mp = _internal_boot_manifest_path()
     if mp.exists():
@@ -4433,7 +5253,7 @@ def set_gpu_power_limit(
         sei.nShow = SW_HIDE
 
         shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32 = _configure_kernel32_win32(ctypes.windll.kernel32)  # type: ignore[attr-defined]
         if not shell32.ShellExecuteExW(ctypes.byref(sei)) or not sei.hProcess:
             raise RuntimeError("Administrator elevation cancelled or failed")
         try:
@@ -4491,6 +5311,10 @@ def format_markdown_report(
     form_factor = "Laptop / Mobile dGPU" if is_mobile else "Desktop GPU"
     board_id = info.get("board_id_hex") or "N/A"
     subsys_id = info.get("subsystem_id_hex") or "N/A"
+    if info.get("subsystem_mismatch") and info.get("nvml_subsystem_id_hex"):
+        subsys_display = f"`{subsys_id}` (PCI.sys 0x2C; NVML reported `{info['nvml_subsystem_id_hex']}`)"
+    else:
+        subsys_display = f"`{subsys_id}`"
     pci_bdf = info.get("pci_bdf") or info.get("bus_hex") or "N/A"
     chip_id = info.get("chip_id_hex") or "N/A"
     vram_mib = info.get("vram_mib") or 0
@@ -4507,7 +5331,7 @@ def format_markdown_report(
         f"| **Platform Mode** | {mode_label} |",
         f"| **GPU Model** | `{gpu_name}` ({form_factor}) |",
         f"| **Silicon Die / Tier** | `{die_name}` (`{chip_id}`, `{tier}`) |",
-        f"| **PCI ID / Subsystem** | `{board_id}` / `{subsys_id}` |",
+        f"| **PCI ID / Subsystem** | `{board_id}` / {subsys_display} |",
         f"| **PCIe BDF** | `{pci_bdf}` |",
         f"| **VRAM Volume / Window** | `{vram_mib} MiB` (`[{vram_min}..{vram_max}]`) |",
         f"| **VBIOS Version** | `{vbios_ver}` |",

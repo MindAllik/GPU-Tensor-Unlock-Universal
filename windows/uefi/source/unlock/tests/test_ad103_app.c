@@ -353,7 +353,8 @@ static EFI_STATUS EFIAPI app_read_config(EFI_PCI_IO_PROTOCOL *p,EFI_PCI_IO_PROTO
 }
 static EFI_STATUS EFIAPI attributes(EFI_PCI_IO_PROTOCOL *p,EFI_PCI_IO_PROTOCOL_ATTRIBUTE_OPERATION op,UINT64 mask,UINT64 *out) {
   CHECK(current_tpl<=TPL_NOTIFY);
-  if((mask&EFI_PCI_IO_ATTRIBUTE_BUS_MASTER) || fake.maps || Gu.master_attributes_pending) {
+  if((mask&EFI_PCI_IO_ATTRIBUTE_BUS_MASTER) || (mask&EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE) ||
+     fake.maps || Gu.master_attributes_pending || Gu.saved || strstr(report_text,"ARMED: one transaction")) {
     CHECK(Gu.owned && Gu.armed && Gu.display_ok && exclusive);
     if(app_mode==APP_MASTER_DISABLE_ERROR && op==EfiPciIoAttributeOperationDisable) {
       fake.master_disables++;return EFI_DEVICE_ERROR;

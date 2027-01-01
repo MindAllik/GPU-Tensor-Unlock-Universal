@@ -26,12 +26,12 @@ packages preserve the extracted agreement alongside the firmware.
 The GA102 V67 constants are adapted from WildFlash1st/cmp90hx-unlock at commit
 `76940ae583281daa2b883518a2e89b56c11d3a46`, patch
 `driver/patches/cmp90-rejoin15/0014-6104303-cmp90hx-stockflow-rejoin14-multigpu-state.patch`,
-function `_kgspCmp90FillV67Signature`. The TU102 V67 six-write payload constants
-(`tu102_v67`, fill `0x000004a7`, write entry `0x10b9`, canary `0x6140`,
-cleanup `0x7f27 -> 0x0ccb`, exit `0x7ea4`) are adapted from
-`Zagitta/gpu-unlock` (`kernel/gpu_unlock/recipes.c`, GPL-2.0-only), building on
-earlier Turing CMP research in `xrip/cmp50hx-unlock` and
-`PZH1gdmu/CMP40HX-Unlock`. That license is preserved in `licenses/GPL-2.0.txt`.
+function `_kgspCmp90FillV67Signature`. The TU102 V67 two-write payload constants
+(`tu102-v67-2w`, fill `0x000004a7`, write entry `0x10b9`, canary `0x6140`,
+ACR mutex 3 release `0x0cbd -> 0x0e85`, normal finalize exit `0x7ea4`, SHA-256
+`b0ec9029...`) are adapted from `nlzy/turing-unlock` and `Zagitta/gpu-unlock`
+PR #294 (`kernel/gpu_unlock/recipes.c`, GPL-2.0-only), building on earlier
+Turing CMP research in `xrip/cmp50hx-unlock` and `PZH1gdmu/CMP40HX-Unlock`. That license is preserved in `licenses/GPL-2.0.txt`.
 The generated images are separate files; the extracted NVIDIA images are never
 rewritten.
 

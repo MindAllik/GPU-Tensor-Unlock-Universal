@@ -871,14 +871,25 @@ class LinuxUnlockApp(tk.Tk):
                 self.log("[START] Building NVIDIA 610.43.03 firmware assets, compiling gpu_unlock.ko, and executing modprobe...")
                 res = linux_backend.build_and_apply_linux_unlock(self.hw_info, log_fn=self.log)
                 if res["returncode"] == 0:
-                    self.log(f"[SUCCESS] Executed: {res['modprobe_cmd']}")
-                    rep = linux_backend.read_linux_kernel_log(expected_bdf=self.var_bdf.get().strip() or None)
-                    if rep.get("found"):
-                        for key in ("entry_line", "payload_line", "ss0_line", "ss1_line", "flr_line", "final_line"):
-                            if rep.get(key):
-                                self.log(f"  {rep[key]}")
+                    if res.get("mode") == "early_boot_initramfs":
+                        self.log(
+                            "[SUCCESS] DKMS module, firmware, and early-boot initramfs hook staged. "
+                            "Apply the bootloader command above and perform a cold power-off."
+                        )
+                    else:
+                        self.log(f"[SUCCESS] Executed: {res['modprobe_cmd']}")
+                        rep = linux_backend.read_linux_kernel_log(expected_bdf=self.var_bdf.get().strip() or None)
+                        if rep.get("found"):
+                            for key in ("entry_line", "payload_line", "ss0_line", "ss1_line", "flr_line", "final_line"):
+                                if rep.get(key):
+                                    self.log(f"  {rep[key]}")
+                elif res["returncode"] == 126:
+                    self.log(f"[INFO] Firmware assets staged at {res['assets_dir']}. Run the printed command with sudo in a terminal.")
                 else:
-                    self.log(f"[INFO] Firmware assets staged at {res['assets_dir']}. Run the printed command with sudo if needed.")
+                    self.log(
+                        f"[ERROR] DKMS / unlock command failed (exit code {res['returncode']}). "
+                        f"Firmware assets remain cached at {res['assets_dir']}; review the error output above."
+                    )
                 self.log("=" * 72)
             except Exception as exc:
                 self.log(f"[ERROR] Apply unlock failed: {exc}")

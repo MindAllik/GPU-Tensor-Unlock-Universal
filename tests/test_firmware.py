@@ -40,12 +40,31 @@ class FirmwareTests(unittest.TestCase):
         payload = generate_v67.build_tu102_payload()
         entry = self.manifest["generated_tu102_payload"]
         turing_entry = self.turing_manifest["payload"]
+        uefi_assets = {item["Name"]: item for item in json.loads((ROOT / "windows/uefi/source/unlock/assets.json").read_text())}
         digest = hashlib.sha256(payload).hexdigest()
         self.assertEqual(len(payload), 64000)
-        self.assertEqual(digest, "6f121ea4c482d3929032d006cf2eac644c3c63c874625a84acba8eb1631fdf60")
+        self.assertEqual(digest, "b0ec90294d1de3c67e024631c0a11000f281470d76eed806fc24c66b7fd1ef41")
         self.assertEqual(digest, generate_v67.TU102_PAYLOAD_SHA256)
         self.assertEqual(digest, entry["sha256"])
         self.assertEqual(digest, turing_entry["sha256"])
+        self.assertEqual(digest, uefi_assets["v67-tu102-610.43.03.bin"]["Sha256"])
+        # Pin {value_off, address_off} slot order so address/value cannot be swapped again.
+        expected_writes = [
+            (0x00409650, 0xFFFFFFFF, 0xF944, 0xF940),
+            (0x001FA828, 0x00000000, 0xF95C, 0xF958),
+        ]
+        actual_writes = [
+            tuple(int(w[k], 0) for k in ("address", "value", "address_offset", "value_offset"))
+            for w in entry["ordered_writes"]
+        ]
+        self.assertEqual(actual_writes, expected_writes)
+        for address, value, address_offset, value_offset in actual_writes:
+            self.assertEqual(struct.unpack_from("<I", payload, address_offset)[0], address)
+            self.assertEqual(struct.unpack_from("<I", payload, value_offset)[0], value)
+        # Keep TU102 derived asset pins synchronized across artifacts, turing manifest, and UEFI assets.json.
+        for name, expected_sha in self.turing_manifest["derived_assets"].items():
+            self.assertEqual(self.manifest["derived_assets"][name], expected_sha)
+            self.assertEqual(uefi_assets[name]["Sha256"], expected_sha)
         overrides = {int(word["offset"], 0): int(word["value"], 0)
                      for word in entry["overrides"]}
         self.assertEqual(len(overrides), 36)

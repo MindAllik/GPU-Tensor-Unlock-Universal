@@ -31,7 +31,7 @@ BOOLEAN GuCheckConfig(const UINT32 Config[64], UINTN Segment, UINTN Bus,
   *Out = Caps;
   if (Config == NULL || Segment != GU_BOARD_SEGMENT || Bus != GU_BOARD_BUS || Device != GU_BOARD_DEVICE || Function != GU_BOARD_FUNCTION)
     return FALSE;
-  if (Config[0] != GU_BOARD_ID || (GU_BOARD_SUBSYSTEM != 0U && Config[0x2c / 4] != GU_BOARD_SUBSYSTEM) ||
+  if (Config[0] != GU_BOARD_ID || !GuSubsysMatches(Config[0x2c / 4]) ||
       ConfigByte(Config, 0x0b) != PCI_CLASS_DISPLAY ||
       (ConfigByte(Config, PCI_HEADER_TYPE_OFFSET) & 0x7fU) != HEADER_TYPE_DEVICE)
     return FALSE;

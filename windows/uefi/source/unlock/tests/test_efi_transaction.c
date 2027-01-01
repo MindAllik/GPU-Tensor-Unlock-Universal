@@ -493,6 +493,9 @@ static EFI_STATUS EFIAPI master_attributes(EFI_PCI_IO_PROTOCOL *p,
   if(op==EfiPciIoAttributeOperationGet) {
     CHECK(out && !mask);*out=fake.pci_attributes;return EFI_SUCCESS;
   }
+  if(op==EfiPciIoAttributeOperationDisable && !out && mask==EFI_PCI_IO_ATTRIBUTE_DUAL_ADDRESS_CYCLE) {
+    fake.pci_attributes&=~mask;return EFI_SUCCESS;
+  }
   CHECK(!out && mask==EFI_PCI_IO_ATTRIBUTE_BUS_MASTER);
   UINT16 command=*(UINT16 *)(config+4);
   if(op==EfiPciIoAttributeOperationEnable) {

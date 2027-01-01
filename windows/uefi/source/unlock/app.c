@@ -23,6 +23,7 @@ static UINT16 InitialBootCommand;
 static UINT64 InitialPciAttributes;
 static const char *Stage;
 static BOOLEAN ExpectDetached;
+static BOOLEAN DriverReleased;
 static GU_RELEASE_OWNER PendingOwner;
 typedef struct { EFI_HANDLE handle,parent; VOID *gop; UINT64 base,size; UINT32 width,height,stride,format; } OTHER_DISPLAY;
 static OTHER_DISPLAY OtherDisplays[8];
@@ -152,6 +153,22 @@ static EFI_STATUS ReadConfig(UINT32 *Config) {
   }
   return EFI_SUCCESS;
 }
+static BOOLEAN ConfigsEqualModuloRw1c(const UINT32 A[64],const UINT32 B[64],UINT16 PcieCap) {
+  UINT32 ca[64],cb[64];
+  memcpy(ca,A,sizeof(ca));
+  memcpy(cb,B,sizeof(cb));
+  /* Mask volatile RW1C PCI_STATUS[15:11] and PCI_EXP_DEVSTA[3:0] error bits
+     (transient OCuLink / PCIe correctable errors) while keeping TRPND and all
+     Command/BAR/Cap bits strictly compared. */
+  ca[1]&=~0xf8000000U;
+  cb[1]&=~0xf8000000U;
+  if(PcieCap>=0x40U && PcieCap+12U<=256U) {
+    UINTN devsta_idx=(PcieCap+8U)/4U;
+    ca[devsta_idx]&=~0x000f0000U;
+    cb[devsta_idx]&=~0x000f0000U;
+  }
+  return memcmp(ca,cb,sizeof(ca))==0;
+}
 static EFI_STATUS ConfigCheck(BOOLEAN Save) {
   UINT32 config[64];GU_CAPS caps;UINTN segment,bus,device,function;
   EFI_STATUS status=Gu.pci->GetLocation(Gu.pci,&segment,&bus,&device,&function);
@@ -167,7 +184,7 @@ static EFI_STATUS ConfigCheck(BOOLEAN Save) {
   BOOLEAN valid=checked && class_ok && bme_ok &&
     !(config[4]&1U) && ((config[4]&6U)==0 || (config[4]&6U)==4) &&
     !(config[(caps.pcie+8)/4]&0x00200000U);
-  BOOLEAN same=Save || !memcmp(config,InitialConfig,sizeof(config));
+  BOOLEAN same=Save || ConfigsEqualModuloRw1c(config,InitialConfig,caps.pcie);
   if(Save || !valid || !same)ConfigLog(config);
   GuLog("target BDF=%zu:%zu:%zu.%zu checks=%u pm=%#x pcie=%#x msi=%#x msix=%#x\n",
     (size_t)segment,(size_t)bus,(size_t)device,(size_t)function,checked,
@@ -195,6 +212,19 @@ static EFI_STATUS RestoreDecode(VOID) {
   status=ReadConfig(current);if(EFI_ERROR(status))return status;
   GuLogText("config before decode restore (256 valid bytes):\n");ConfigLog(current);
   if(!GuTargetConfig(current,segment,bus,device,function))return EFI_UNSUPPORTED;
+  /* If DriverBinding->Stop() transitioned a headless/OCuLink GPU into D3hot, wake back to D0. */
+  if(Gu.pm_cap>=0x40U && Gu.pm_cap+6U<=256U) {
+    UINT16 pmcsr=0;
+    if(!EFI_ERROR(GuConfigRead(EfiPciIoWidthUint16,(UINT32)Gu.pm_cap+4U,&pmcsr)) && (pmcsr&3U)!=0U) {
+      UINT16 d0=(UINT16)(pmcsr&~3U);
+      if(!EFI_ERROR(GuConfigWrite(EfiPciIoWidthUint16,(UINT32)Gu.pm_cap+4U,&d0))) {
+        GuStall(10000);
+        GuLog("decode restore PM wake: pm_cap=%#x pmcsr=%#x->%#x\n",(unsigned)Gu.pm_cap,(unsigned)pmcsr,(unsigned)d0);
+        status=ReadConfig(current);if(EFI_ERROR(status))return status;
+      }
+    }
+    if(Gu.fault)return EFI_DEVICE_ERROR;
+  }
   if(InitialBootBme) {
     /* Motherboard BIOS / UEFI GOP had BME enabled while GOP was bound. Now that
        GOP is disconnected and we own the controller exclusively, ensure BME is
@@ -210,17 +240,21 @@ static EFI_STATUS RestoreDecode(VOID) {
     EFI_STATUS clr=GuClearMaster();
     if(EFI_ERROR(clr))return clr;
     status=ReadConfig(current);if(EFI_ERROR(status))return status;
-    /* Stopping the NVIDIA UEFI GOP driver on boards that booted with BME=1 can
-       update volatile PCI Status / PCIe Device Status / vendor scratch dwords
-       while leaving BAR0..BAR5 and capabilities intact. Refresh non-BAR dwords
-       in InitialConfig when structural config validation passes. */
+  }
+  /* Stopping the NVIDIA UEFI GOP driver (including on headless OCuLink eGPUs)
+     can update volatile PCI Status / PCIe Device Status / vendor scratch dwords
+     while leaving BAR0..BAR5, ROM, and capabilities intact. Refresh non-BAR
+     dwords in InitialConfig when structural config validation passes and BME=0. */
+  {
     GU_CAPS post_caps;
     UINT32 temp_cfg[64];
     memcpy(temp_cfg,current,sizeof(temp_cfg));
     temp_cfg[1]|=(InitialConfig[1]&3U);
     BOOLEAN bars_match=(memcmp(&current[4],&InitialConfig[4],6*sizeof(UINT32))==0) &&
                        ((current[12]&~1U)==(InitialConfig[12]&~1U));
-    if(bars_match && !(current[1]&4U) && GuCheckConfig(temp_cfg,segment,bus,device,function,&post_caps)) {
+    if(bars_match && !(current[1]&4U) && GuCheckConfig(temp_cfg,segment,bus,device,function,&post_caps) &&
+       post_caps.pm==Gu.pm_cap && post_caps.pcie==Gu.pcie_cap &&
+       post_caps.msi==Gu.msi_cap && post_caps.msix==Gu.msix_cap) {
       UINT32 saved_cmd_lo=InitialConfig[1]&0x0000fffbU;
       for(UINTN k=0;k<64;k++) {
         if(k==0 || k==2 || k==3 || (k>=4 && k<=9) || k==11 || k==12)continue;
@@ -233,7 +267,7 @@ static EFI_STATUS RestoreDecode(VOID) {
   memcpy(normalized,current,sizeof(normalized));normalized[1]|=missing;
   /* Restore only cleared, previously enabled IO/MEM bits. Every other bit,
      including BME, status, BAR, ROM and PM/capability state must be unchanged. */
-  if(memcmp(normalized,InitialConfig,sizeof(normalized))) {
+  if(!ConfigsEqualModuloRw1c(normalized,InitialConfig,Gu.pcie_cap)) {
     GuLogText("decode restore refused: config differs beyond cleared original IO/MEM bits\n");
     return EFI_UNSUPPORTED;
   }
@@ -244,11 +278,11 @@ static EFI_STATUS RestoreDecode(VOID) {
   status=Gu.pci->Attributes(Gu.pci,EfiPciIoAttributeOperationSupported,0,&supported);
   GuLog("decode supported attributes: status=%#llx mask=%#llx\n",(unsigned long long)status,(unsigned long long)supported);
   if(EFI_ERROR(status))return status;
-  if(InitialBootBme && !(supported&EFI_PCI_IO_ATTRIBUTE_IO) && (supported&EFI_PCI_IO_ATTRIBUTE_MEMORY)) {
+  if((missing&1U) && !(supported&EFI_PCI_IO_ATTRIBUTE_IO) && (supported&EFI_PCI_IO_ATTRIBUTE_MEMORY)) {
     needed&=~EFI_PCI_IO_ATTRIBUTE_IO;
     missing&=~1U;
     InitialConfig[1]&=~1U;
-    if(!missing){GuLogText("decode restore not needed (MMIO decode already active)\n");return EFI_SUCCESS;}
+    if(!missing){GuLogText("decode restore not needed (MMIO decode already active; root port has no IO aperture)\n");return EFI_SUCCESS;}
   }
   if((supported&needed)!=needed)return EFI_UNSUPPORTED;
   status=Gu.pci->Attributes(Gu.pci,EfiPciIoAttributeOperationGet,0,&attributes);
@@ -270,7 +304,7 @@ static EFI_STATUS RestoreDecode(VOID) {
     if(InitialBootBme && !EFI_ERROR(enabled) && (after[1]&2U) && !(after[1]&4U)) {
       InitialConfig[1]=after[1];
     }
-    matched=!memcmp(after,InitialConfig,sizeof(after));GuLog("decode readback matched=%u\n",matched);
+    matched=ConfigsEqualModuloRw1c(after,InitialConfig,Gu.pcie_cap);GuLog("decode readback matched=%u\n",matched);
   }
   if(EFI_ERROR(enabled))return enabled;
   if(EFI_ERROR(status))return status;
@@ -338,13 +372,13 @@ static EFI_STATUS FindTarget(VOID) {
       EFI_STATUS cs=pci->Pci.Read(pci,EfiPciIoWidthUint32,0x08,1,&class_rev);
       if(EFI_ERROR(ls) || EFI_ERROR(ss) || EFI_ERROR(cs)){status=EFI_DEVICE_ERROR;break;}
       if(id==GU_BOARD_ID && seg==GU_BOARD_SEGMENT && bus==GU_BOARD_BUS && dev==GU_BOARD_DEVICE &&
-         func==GU_BOARD_FUNCTION && (GU_BOARD_SUBSYSTEM==0U || subsys==GU_BOARD_SUBSYSTEM)) {
+         func==GU_BOARD_FUNCTION && GuSubsysMatches(subsys)) {
         found++;Gu.handle=handles[i];Gu.pci=pci;target_class_rev=class_rev;
       } else if((class_rev>>24)==0x03U || id==GU_BOARD_ID) {
-        GuLog("PCI non-target candidate skipped: BDF=%zu:%zu:%zu.%zu id=%#x subsys=%#x (expected BDF=%u:%u:%u.%u id=%#x subsys=%#x)\n",
+        GuLog("PCI non-target candidate skipped: BDF=%zu:%zu:%zu.%zu id=%#x subsys=%#x (expected BDF=%u:%u:%u.%u id=%#x subsys=%#x alt=%#x)\n",
           (size_t)seg,(size_t)bus,(size_t)dev,(size_t)func,id,subsys,
           (unsigned)GU_BOARD_SEGMENT,(unsigned)GU_BOARD_BUS,(unsigned)GU_BOARD_DEVICE,(unsigned)GU_BOARD_FUNCTION,
-          (unsigned)GU_BOARD_ID,(unsigned)GU_BOARD_SUBSYSTEM);
+          (unsigned)GU_BOARD_ID,(unsigned)GU_BOARD_SUBSYSTEM,(unsigned)GU_BOARD_SUBSYSTEM_ALT);
       }
     }
   }
@@ -392,6 +426,16 @@ static EFI_STATUS ColdCheck(VOID) {
   UINT32 hi=GuRead32(0x1fa828),plm=GuRead32(GU_FEAT_PLM_OFFSET),ss0=GuRead32(GU_FEAT_SS0_OFFSET),ss1=GuRead32(GU_FEAT_SS1_OFFSET);
   GuLog("cold state: chip=%#x plm=%#x gfw=%#x/%#x/%#x WPR2_HI=%#x SS0=%#x SS1=%#x\n",
     chip,plm,s.plm,s.boot,s.cpuctl,hi,ss0,ss1);
+#if defined(GU_ARCH_TURING) && GU_ARCH_TURING
+  UINT32 vram=0;
+  {
+    UINT32 cap=GuRead32(GU_TU102_LOCAL_MEM_RANGE_OFFSET);
+    if(!Gu.fault && !GuInaccessible32(cap)) {
+      vram=((cap>>4)&63U)<<(cap&15U);
+      if(cap&(1U<<30))vram=(vram/16U)*15U;
+    }
+  }
+#else
   UINT32 wpr_cfg=GuRead32(0x1fa7cc),fbpa=GuRead32(0x9a0148),wpr=GuRead32(0x1fa7c4);
   GuLog("cold PLMs: WPR_CFG=%#x FBPA=%#x WPR=%#x FEAT=%#x\n",wpr_cfg,fbpa,wpr,plm);
   /* Diagnostic reads requested for RUN07 follow-up. The meaning/bit map of
@@ -402,13 +446,7 @@ static EFI_STATUS ColdCheck(VOID) {
   GuLog("cold diagnostic: reg=0x823b00 name=SOURCE_ENABLE_CANDIDATE_RAW value=%#x decoded=0\n",source_raw);
   GuLog("cold diagnostic: reg=0x8403c4 name=RESET_PLM_CANDIDATE_RAW value=%#x decoded=0\n",reset_plm);
   UINT32 vram=GuRead32(0x1183a4);
-  if((!vram || GuInaccessible32(vram)) && !Gu.fault) {
-    UINT32 cap=GuRead32(GU_TU102_LOCAL_MEM_RANGE_OFFSET);
-    if(!Gu.fault && !GuInaccessible32(cap)) {
-      vram=((cap>>4)&63U)<<(cap&15U);
-      if(cap&(1U<<30))vram=(vram/16U)*15U;
-    }
-  }
+#endif
   GU_COLD_STATE cold_class=GuClassifyColdState(plm,ss0,ss1,hi);
   GuLog("VRAM register=%#x (%u MiB); accepted=[%#x..%#x] MiB; cold_class=%u; layout uses actual register\n",
     vram,vram,(unsigned)GU_VRAM_MIN_MIB,(unsigned)GU_VRAM_MAX_MIB,(unsigned)cold_class);
@@ -551,7 +589,7 @@ static EFI_STATUS Arm(VOID) {
 #endif
 }
 static VOID PausePreflightFailure(VOID) {
-  if(GuScreenDetached || Gu.started || !Table->ConIn || !Table->ConIn->ReadKeyStroke)return;
+  if(GuScreenDetached || DriverReleased || Gu.started || !Table->ConIn || !Table->ConIn->ReadKeyStroke)return;
   if(Table->ConIn->Reset)Table->ConIn->Reset(Table->ConIn,FALSE);
   GuConsole("Preflight stopped before unlock. See the FINAL stage above and REPORT.TXT.\n");
   GuConsole("Press Enter or Esc to return to firmware; automatic return in 60 seconds. U cannot start an attempt here.\n");
@@ -598,7 +636,7 @@ EFI_STATUS EFIAPI EfiMain(EFI_HANDLE Image,EFI_SYSTEM_TABLE *St) {
 #if defined(GU_CHAIN_STAGE2) && GU_CHAIN_STAGE2
   Stage2Image=NULL;Stage2DevicePath=NULL;
 #endif
-  WindowsDevicePath=NULL;GuScreenDetached=FALSE;ExpectDetached=FALSE;PromDigestLatched=FALSE;LatchedPromSpanBytes=0;InitialTargetMatched=0;LatchedChip=0;InitialBootBme=FALSE;InitialBootCommand=0;InitialPciAttributes=0;
+  WindowsDevicePath=NULL;GuScreenDetached=FALSE;ExpectDetached=FALSE;DriverReleased=FALSE;PromDigestLatched=FALSE;LatchedPromSpanBytes=0;InitialTargetMatched=0;LatchedChip=0;InitialBootBme=FALSE;InitialBootCommand=0;InitialPciAttributes=0;
   DisplaysLatched=FALSE;OtherCount=0;memset(OtherDisplays,0,sizeof(OtherDisplays));
   Table=St;GuInit(St->BootServices,NULL);Gu.image=Image;Gu.display_check=DisplayCheck;Gu.verify_prom_span=GuVerifyPreparedPromSpan;
   memset(&PendingOwner,0,sizeof(PendingOwner));
@@ -693,8 +731,9 @@ EFI_STATUS EFIAPI EfiMain(EFI_HANDLE Image,EFI_SYSTEM_TABLE *St) {
     if(!EFI_ERROR(status) && !GuSameReleaseOwner(&PendingOwner,&current))status=EFI_ABORTED;
     if(EFI_ERROR(status)){status=Step(status);goto finish;}
     EFI_PCI_IO_PROTOCOL *prior=Gu.pci;
-    Stage="driver-release";release_attempted=TRUE;Gu.armed=TRUE;Gu.pci=NULL;
-    GuScreenDetached=TRUE;ExpectDetached=TRUE;
+    Stage="driver-release";release_attempted=TRUE;DriverReleased=TRUE;Gu.armed=TRUE;Gu.pci=NULL;
+    GuScreenDetached=(InitialTargetMatched>0 || PendingOwner.child_count>0 || OtherCount==0);
+    ExpectDetached=TRUE;
     EFI_STATUS released=Gu.bs->DisconnectController(Gu.handle,current.agent,NULL);
     EFI_TPL refresh_tpl=Gu.bs->RaiseTPL(TPL_NOTIFY);
     EFI_STATUS refreshed=GuRefreshTargetPci();
@@ -706,6 +745,8 @@ EFI_STATUS EFIAPI EfiMain(EFI_HANDLE Image,EFI_SYSTEM_TABLE *St) {
     Stage="ownership-after-release";status=Step(GuClaimController());if(EFI_ERROR(status))goto finish;
     Stage="display-after-release";Gu.display_ok=DisplayCheck();status=Step(Gu.display_ok?EFI_SUCCESS:EFI_UNSUPPORTED);if(EFI_ERROR(status))goto finish;
     Stage="decode-after-release";status=Step(RestoreDecode());if(EFI_ERROR(status))goto finish;
+    GuCheckpointReport();
+    if(!GuLogReady()){status=EFI_DEVICE_ERROR;goto finish;}
     Stage="config-after-release";status=Step(ConfigCheck(FALSE));if(EFI_ERROR(status))goto finish;
     Stage="bar0-after-release";status=Step(BarCheck());if(EFI_ERROR(status))goto finish;
     Stage="cold-after-release";status=Step(ColdCheck());if(EFI_ERROR(status))goto finish;
@@ -765,6 +806,13 @@ finish:
   else GuConsole("Preflight or logging failed; no new attempt will start.\n");
   if(!GuLogReady()){status=EFI_DEVICE_ERROR;if(release_attempted)ReleaseHalt(status,attempted);if(Gu.started)Halt();}
   if(attempted && !GuSafeToReturn())Halt();
+  if(!attempted && !Gu.started && !release_attempted) {
+#if defined(GU_CHAIN_STAGE2) && GU_CHAIN_STAGE2
+    if(!Stage2Image)PreloadStage2();
+#else
+    if(KOH_INTERNAL_DISK_MODE && !GU_CHAINED_STAGE && !WindowsImage)PreloadWindows();
+#endif
+  }
   EFI_STATUS closed=GuIoClose();
   if(EFI_ERROR(closed)){if(release_attempted)ReleaseHalt(closed,attempted);if(Gu.started)Halt();status=closed;}
   if(Gu.owned) {
@@ -777,24 +825,62 @@ finish:
     UINTN bytes=0;CHAR16 *data=NULL;
 #if defined(GU_CHAIN_STAGE2) && GU_CHAIN_STAGE2
     GuConsole("Chaining to next GPU unlock stage.\n");
+    /* Unload WindowsImage before Stage2 so two copies of bootmgfw.efi never share <4 GiB RAM. */
     if(WindowsImage){Gu.bs->UnloadImage(WindowsImage);WindowsImage=NULL;}
+    GuFree(WindowsDevicePath);WindowsDevicePath=NULL;
     status=Gu.bs->StartImage(Stage2Image,&bytes,&data);
+    if(data){GuFree(data);data=NULL;}
+    /* Stage2 only returns here if it failed to launch or cleanly skipped without touching hardware
+       (any post-attempt failure in Stage2 halts inside Stage2 and never returns).
+       Reload WindowsImage once and boot Windows so previously unlocked card(s) remain unlocked. */
+    GuScreenDetached=FALSE;
+    GuConsole("Next GPU stage exited cleanly without starting Windows; continuing to Windows Boot Manager.\n");
+    if(!EFI_ERROR(PreloadWindowsEx(FALSE)) && WindowsImage) {
+      bytes=0;
+      status=Gu.bs->StartImage(WindowsImage,&bytes,&data);
+      if(data){GuFree(data);data=NULL;}
+    }
 #else
     status=Gu.bs->StartImage(WindowsImage,&bytes,&data);
+    if(data){GuFree(data);data=NULL;}
 #endif
-    if(data)GuFree(data);
     /* Returning after a hardware attempt could permit accidental rerun. */
     GuScreenDetached=TRUE;Halt();
   }
   else GuConsole("Attempt cancelled or rejected. Returning without another attempt.\n");
-  if(KOH_INTERNAL_DISK_MODE && !attempted && !Gu.started && !release_attempted && !WindowsImage) {
-    PreloadWindows();
-  }
-  if(KOH_INTERNAL_DISK_MODE && !attempted && !Gu.started && !release_attempted && WindowsImage) {
-    GuConsole("Internal-disk mode: booting Windows normally without GPU unlock.\n");
-    UINTN bytes=0;CHAR16 *data=NULL;
-    Gu.bs->StartImage(WindowsImage,&bytes,&data);
-    if(data)GuFree(data);
+  if(!attempted && !Gu.started && !release_attempted) {
+#if defined(GU_CHAIN_STAGE2) && GU_CHAIN_STAGE2
+    /* Earlier card in an N-GPU chain skipped cleanly: still chain forward so remaining cards can unlock. */
+    if(EFI_ERROR(status) && status!=EFI_ABORTED && status!=EFI_TIMEOUT)PausePreflightFailure();
+    if(Stage2Image) {
+      if(WindowsImage){Gu.bs->UnloadImage(WindowsImage);WindowsImage=NULL;}
+      GuFree(WindowsDevicePath);WindowsDevicePath=NULL;
+      GuConsole("Current GPU stage skipped cleanly; chaining to next GPU unlock stage.\n");
+      UINTN bytes=0;CHAR16 *data=NULL;
+      status=Gu.bs->StartImage(Stage2Image,&bytes,&data);
+      if(data){GuFree(data);data=NULL;}
+    }
+    if(KOH_INTERNAL_DISK_MODE && !GU_CHAINED_STAGE) {
+      if(!WindowsImage)PreloadWindowsEx(FALSE);
+      if(WindowsImage) {
+        GuConsole("Internal-disk mode: booting Windows normally without GPU unlock.\n");
+        UINTN bytes=0;CHAR16 *data=NULL;
+        Gu.bs->StartImage(WindowsImage,&bytes,&data);
+        if(data)GuFree(data);
+      }
+    }
+#else
+    if(GU_CHAINED_STAGE) {
+      /* Terminal chained stage skipped cleanly without touching hardware: show any preflight error
+         briefly and return to the parent stage, which owns the single Windows fallback boot. */
+      if(EFI_ERROR(status) && status!=EFI_ABORTED && status!=EFI_TIMEOUT)PausePreflightFailure();
+    } else if(KOH_INTERNAL_DISK_MODE && WindowsImage) {
+      GuConsole("Internal-disk mode: booting Windows normally without GPU unlock.\n");
+      UINTN bytes=0;CHAR16 *data=NULL;
+      Gu.bs->StartImage(WindowsImage,&bytes,&data);
+      if(data)GuFree(data);
+    }
+#endif
   }
   if(WindowsImage)Gu.bs->UnloadImage(WindowsImage);
 #if defined(GU_CHAIN_STAGE2) && GU_CHAIN_STAGE2
@@ -802,6 +888,6 @@ finish:
   GuFree(Stage2DevicePath);Stage2DevicePath=NULL;
 #endif
   GuFree(WindowsDevicePath);WindowsDevicePath=NULL;
-  if(EFI_ERROR(status) && status!=EFI_ABORTED && status!=EFI_TIMEOUT && !release_attempted)PausePreflightFailure();
+  if(EFI_ERROR(status) && status!=EFI_ABORTED && status!=EFI_TIMEOUT && !release_attempted && !GU_CHAINED_STAGE && !GU_CHAIN_STAGE2)PausePreflightFailure();
   return status;
 }

@@ -22,9 +22,10 @@ All register overrides are volatile and reside in GPU MMIO space until the next 
    - In Section `[02]`, verify that **LLVM (`clang` / `lld-link`)** and **Python `zstandard`** are installed. If either is missing, click **`INSTALL MISSING DEPENDENCIES (LLVM + ZSTD)`**.
 3. **Record your stock baseline**:
    - In Section `[04]`, click **`RUN LIVE TENSOR BENCHMARK`**, wait for the PTX kernels to finish, and click **`SAVE AS 'BEFORE' (STOCK)`**.
-4. **Build and write the bootable FAT32 USB drive**:
-   - Insert a **FAT32**-formatted USB flash drive, select it in Section `[03]`, and click **`>> BUILD & WRITE BOOTABLE USB <<`**.
-   - The builder downloads and SHA-256 verifies the pinned `610.43.03` firmware inputs (caching them locally in `~/.cache/gpu-tensor-unlock`), compiles `BOOTX64.EFI` for your exact board profile, and writes `EFI/Boot/BOOTX64.EFI` and `GPU-UNLOCK/ASSETS/` to the USB drive.
+4. **Build and write the bootable FAT32 USB drive (or use No-USB Internal Disk Mode)**:
+   - **FAT32 USB**: Insert a **FAT32**-formatted USB flash drive, select it in Section `[03]`, and click **`>> BUILD & WRITE BOOTABLE USB <<`**. The builder downloads and SHA-256 verifies the pinned `610.43.03` firmware inputs (caching them locally in `~/.cache/gpu-tensor-unlock`), compiles `BOOTX64.EFI` for your exact board profile, and writes `EFI/Boot/BOOTX64.EFI` and `GPU-UNLOCK/ASSETS/` to the USB drive.
+   - **No-USB Internal Disk Mode (optional)**: Select a dedicated internal FAT32 partition (`>= 150 MB`, `>= 95 MB` free) or a mounted spacious EFI System Partition (`>= 220 MB` free, e.g. `mountvol S: /S`), relaunch as Administrator, and choose **Install Auto-Unlock** or **One-Shot (`BootNext`)**. The installer exports a BCD backup and writes directly to `\EFI\GPU-UNLOCK\unlockx64.efi` without touching stock `\EFI\Boot\BOOTX64.EFI`, guarded by `ATTEMPT.FLG` boot-loop protection and a 5-second `Esc` bypass.
+   - **Multi-GPU (2–8 GPUs)**: Enable **"Unlock ALL supported GPUs (chained)"** to stage `BOOTX64.EFI` / `unlockx64.efi` $\rightarrow$ `\GPU-UNLOCK\STAGE2.EFI` $\rightarrow$ ... $\rightarrow$ Windows.
 5. **Prepare BitLocker and Secure Boot**:
    - If BitLocker is enabled on `C:`, suspend protection for one reboot from an Administrator PowerShell prompt before changing BIOS settings:
      ```powershell
@@ -89,7 +90,7 @@ All register overrides are volatile and reside in GPU MMIO space until the next 
 3. **Add the parameter to your bootloader and perform a cold power-off**:
    - **Debian / Ubuntu (GRUB2)**: Append the options to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then run `sudo update-grub`.
    - **Arch Linux (GRUB2)**: Append the options to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then run `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
-   - **Fedora / RHEL (`grubby`)**: Run `sudo grubby --update-kernel=ALL --args="gpu_unlock.targets=0000:01:00.0 ..."`.
+   - **Fedora / Nobara / RHEL (`grubby`)**: Run `sudo grubby --update-kernel=ALL --args="gpu_unlock.targets=0000:01:00.0 ..."` (or `--update-kernel="/boot/vmlinuz-$(uname -r)"` to target only the running kernel).
    - **systemd-boot**: Append the options to the `options` line of your active loader entry in `/boot/loader/entries/*.conf` (keeping a separate stock fallback entry).
    - Shut down the PC, cut AC power for 15–30 seconds, power on, and verify the unlock after login:
      ```sh
@@ -108,11 +109,11 @@ All register overrides are volatile and reside in GPU MMIO space until the next 
     ```sh
     echo "options nvidia NVreg_DynamicPowerManagement=0x00" | sudo tee /etc/modprobe.d/nvidia-runtimepm.conf
     ```
-  - Rebuild your `initramfs` (`sudo mkinitcpio -P`, `sudo update-initramfs -u`, or `sudo dracut --regenerate-all --force`) and perform a cold power-off.
+  - Rebuild your `initramfs` (`sudo mkinitcpio -P`, `sudo update-initramfs -u -k "$(uname -r)"`, or `sudo dracut --force --kver "$(uname -r)"`) and perform a cold power-off.
 
 ## 4. Rollback
 
-- **Windows 10 / 11**: Shut down the PC (cold power-off), remove the USB flash drive, and boot normally from your system SSD. All GPU registers return to factory defaults on power-off. Re-enable Secure Boot and BitLocker if you disabled or suspended them.
+- **Windows 10 / 11**: Shut down the PC (cold power-off), remove the USB flash drive, and boot normally from your system SSD. If using No-USB Internal Disk Mode, click **Uninstall** in Section `[03]` (as Administrator) to remove the `{fwbootmgr}` UEFI entry and clean `\EFI\GPU-UNLOCK` / `\GPU-UNLOCK` (and automatically restore any legacy `v1.3.4` `BOOTX64.BACKUP_*.EFI` if present). All GPU registers return to factory defaults on power-off. Re-enable Secure Boot and BitLocker if you disabled or suspended them.
 - **Linux**: Remove the `gpu_unlock.*` parameters from your bootloader configuration (`GRUB2`, `grubby`, or `systemd-boot`), update the bootloader config, and perform a cold power-off. If a firmware transaction failed and retained DMA pages (`retained=true`), perform a full AC power-off rather than attempting to force-unload `gpu_unlock.ko`.
 
 For architecture details, safety gates, and provenance, see [`docs/ARCHITECTURE_AND_SAFETY.md`](docs/ARCHITECTURE_AND_SAFETY.md), [`docs/SAFETY.md`](docs/SAFETY.md), [`NOTICE.md`](NOTICE.md), and [`firmware/NOTICE.md`](firmware/NOTICE.md).

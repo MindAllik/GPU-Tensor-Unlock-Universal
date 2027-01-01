@@ -1,6 +1,6 @@
 # GPU-Tensor-Unlock-Universal
 
-**Version: 1.3.4**
+**Version: 1.3.5**
 
 **Pre-driver `FMLA32` Tensor Core unlocker and PTX benchmark console for GeForce RTX 40-series (Ada Lovelace), RTX 30-series (Ampere), and RTX 20-series (Turing) on Windows 10/11 (UEFI USB) and Linux (`gpu_unlock.ko`).**
 
@@ -21,12 +21,12 @@ Upstream research repositories proved that the V67 SEC2 Booter chain works on Tu
 ## Key Features
 
 1. **Native Desktop Consoles for Windows and Linux (`Windows_Launch_UI.bat` & `Linux_Launch_UI.sh`)**
-   - **Windows 10 / 11 (`Windows_Launch_UI.bat`)**: Detects the host GPU, USB/SD removable drives, and Windows ESP GUID via zero-Admin Win32 kernel IOCTLs (`IOCTL_STORAGE_QUERY_PROPERTY`, `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`) with `AUTO` UEFI ESP discovery fallback, compiles a board-matched `BOOTX64.EFI`, and stages a bootable FAT32 USB drive with a 30-second manual confirmation prompt (`Press U`).
+   - **Windows 10 / 11 (`Windows_Launch_UI.bat`)**: Detects the host GPU, USB/SD removable drives, and Windows ESP GUID via zero-Admin Win32 kernel IOCTLs (`IOCTL_STORAGE_QUERY_PROPERTY`, `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`, `IOCTL_DISK_GET_PARTITION_INFO_EX`) with `AUTO` UEFI ESP discovery fallback, compiles a board-matched `BOOTX64.EFI`, and supports **FAT32 USB boot**, **No-USB Internal Disk auto-unlock** (`\EFI\GPU-UNLOCK\unlockx64.efi` on a dedicated FAT32 partition or mounted spacious ESP without touching stock `\EFI\Boot\BOOTX64.EFI`), **Multi-GPU chained unlock** (`STAGE2+`), and **OCuLink / headless eGPU** handoff.
    - **Linux (`./Linux_Launch_UI.sh`)**: Builds and verifies the pinned `610.43.03` firmware assets, stages `gpu_unlock.ko` via DKMS + early-boot `initramfs` hooks (or executes live `modprobe` for unbound secondary GPUs), parses transaction stages from `dmesg`, and reads hardware SM issue-rate dividers directly through `/dev/nvidiactl` (`ioctl 0x20801230`) without requiring a CUDA context.
    - **Cross-OS Protection, Multi-Language UI & One-Click Markdown Report Export**: Prevents running the Windows launcher on Linux/Wine or the Linux launcher on Windows, supports instant switching between English (`EN`), Russian (`RU`), Chinese (`ZH`), and Hindi (`HI`), and includes a **`COPY MARKDOWN REPORT`** button in Section `[05]` that copies a formatted GitHub Issues diagnostic report (Hardware profile table, Tensor Core benchmark table, and collapsible `<details>` log block) to the clipboard.
 
 2. **Multi-Source Hardware Auto-Detection & Profile Lock**
-   - Cross-verifies GPU identity across `NVML` (`nvml.dll` / `libnvidia-ml.so.1`), `CUDA Driver API` (`nvcuda.dll` / `libcuda.so.1`), and OS PCI enumerators (Windows `pci.sys` via `Get-PnpDevice` or Linux `/sys/bus/pci/devices/*` + `lspci -Dnn`).
+   - Cross-verifies GPU identity across `NVML` (`nvml.dll` / `libnvidia-ml.so.1`), `CUDA Driver API` (`nvcuda.dll` / `libcuda.so.1`), and OS PCI enumerators (Windows `pci.sys` via Win32 SetupAPI with `Get-PnpDevice` fallback, or Linux `/sys/bus/pci/devices/*` + `lspci -Dnn`). Hardware PCI config `0x2C` takes precedence over NVML for `GU_BOARD_SUBSYSTEM` (with dual-pinned `GU_BOARD_SUBSYSTEM_ALT` when a mismatch is detected).
    - Enforces a strict `PCI Device ID -> Silicon Die -> PMC_BOOT_0` mapping in both host profile generation and UEFI C checks (`GuValidArchChip`), locking hardware fields in the UI so a mismatched chip profile cannot be built accidentally.
    - Includes a **Live CLI Verification** button that displays the exact `nvidia-smi` / `lspci` / PowerShell command and prints the raw system output directly in the console.
 

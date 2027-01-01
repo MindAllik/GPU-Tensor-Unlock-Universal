@@ -33,6 +33,6 @@
     "filename": "v67-tu102-610.43.03.bin",
     "generator": "firmware/generate_v67.py --arch tu102",
     "size": 64000,
-    "sha256": "6f121ea4c482d3929032d006cf2eac644c3c63c874625a84acba8eb1631fdf60"
+    "sha256": "b0ec90294d1de3c67e024631c0a11000f281470d76eed806fc24c66b7fd1ef41"
   }
 }
